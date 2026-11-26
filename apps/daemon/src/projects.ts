@@ -1614,6 +1614,10 @@ const EXT_MIME = {
   '.jsx': 'text/javascript; charset=utf-8',
   '.ts': 'text/typescript; charset=utf-8',
   '.py': 'text/x-python; charset=utf-8',
+  '.rs': 'text/plain; charset=utf-8',
+  '.toml': 'text/plain; charset=utf-8',
+  '.slint': 'text/plain; charset=utf-8',
+  '.wgsl': 'text/plain; charset=utf-8',
   // `.tsx` previously served as `text/typescript`, which browser module
   // loaders and strict CSPs do not accept as a JavaScript MIME. Multi-file
   // React prototypes that load `.tsx` via Babel-standalone (`<script
@@ -1628,6 +1632,10 @@ const EXT_MIME = {
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.svg': 'image/svg+xml',
+  '.wasm': 'application/wasm',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -1752,7 +1760,10 @@ export function kindFor(name) {
   if (['.mp4', '.mov', '.webm'].includes(ext)) return 'video';
   if (['.mp3', '.wav', '.m4a'].includes(ext)) return 'audio';
   if (['.md', '.txt'].includes(ext)) return 'text';
-  if (['.js', '.mjs', '.cjs', '.ts', '.tsx', '.json', '.css', '.py'].includes(ext)) {
+  if ([
+    '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json', '.css', '.scss', '.py',
+    '.rs', '.toml', '.slint', '.wgsl',
+  ].includes(ext)) {
     return 'code';
   }
   if (ext === '.pdf') return 'pdf';

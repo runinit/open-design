@@ -114,6 +114,7 @@ import { connectorService } from '../../connectors/service.js';
 import type { RouteDeps } from '../../server-context.js';
 import { listSkills } from '../../skills.js';
 import { isSafeId, validateProjectPath } from '../../projects.js';
+import { maybeResolveWasmPreviewHtml } from '../../wasm-preview.js';
 import {
   acceptProjectUserSubmission,
   getProjectUserSubmission,
@@ -6630,6 +6631,11 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
     return rewriteOutsideExecutableHtmlRanges(html, rewriteChunk);
   }
 
+  async function maybeResolveStaticPreviewHtml(options: Parameters<typeof maybeResolveWasmPreviewHtml>[0]) {
+    const viteHtml = await maybeResolveVitePreviewHtml(options);
+    return viteHtml === options.file.buffer ? maybeResolveWasmPreviewHtml(options) : viteHtml;
+  }
+
   async function maybeResolveVitePreviewHtml({
     file,
     projectId,
@@ -7111,7 +7117,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
         relPath,
         project.metadata,
         () => setProjectPreviewHeaders(res),
-        async (file) => maybeResolveVitePreviewHtml({
+        async (file) => maybeResolveStaticPreviewHtml({
           file,
           projectId: project.id,
           relPath,
@@ -7193,7 +7199,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
         project?.metadata,
         undefined,
         skipHtmlPreviewBridge ? undefined : async (file) => {
-          const transformed = await maybeResolveVitePreviewHtml({
+          const transformed = await maybeResolveStaticPreviewHtml({
             file,
             projectId,
             relPath,
@@ -7319,7 +7325,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
         project?.metadata,
         () => setPoweredPreviewHeaders(res),
         skipPoweredTransform ? undefined : async (file) => {
-          const transformed = await maybeResolveVitePreviewHtml({
+          const transformed = await maybeResolveStaticPreviewHtml({
             file,
             projectId,
             relPath,

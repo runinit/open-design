@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { listFiles } from '../src/projects.js';
+import { listFiles, mimeFor } from '../src/projects.js';
 
 const tempRoots: string[] = [];
 
@@ -36,5 +36,29 @@ describe('listFiles', () => {
         localPath: filePath,
       }),
     ]);
+  });
+
+  it('lists Rust UI sources as code and WASM as binary without listing build trees', async () => {
+    const projectsRoot = await makeProjectsRoot();
+    const projectId = 'rust-ui';
+    const projectDir = path.join(projectsRoot, projectId);
+    const sourceFiles = ['main.rs', 'Cargo.toml', 'app.slint', 'shader.wgsl'];
+    await mkdir(path.join(projectDir, 'dist'), { recursive: true });
+    await mkdir(path.join(projectDir, 'target', 'debug'), { recursive: true });
+    await Promise.all([
+      ...sourceFiles.map((name) => writeFile(path.join(projectDir, name), 'source')),
+      writeFile(path.join(projectDir, 'app_bg.wasm'), '\0asm'),
+      writeFile(path.join(projectDir, 'dist', 'index.html'), '<!doctype html>'),
+      writeFile(path.join(projectDir, 'target', 'debug', 'app'), 'binary'),
+    ]);
+
+    const files = await listFiles(projectsRoot, projectId);
+
+    expect(Object.fromEntries(files.map(({ name, kind }) => [name, kind]))).toEqual({
+      ...Object.fromEntries(sourceFiles.map((name) => [name, 'code'])),
+      'app_bg.wasm': 'binary',
+    });
+    for (const name of sourceFiles) expect(mimeFor(name)).toBe('text/plain; charset=utf-8');
+    expect(mimeFor('app_bg.wasm')).toBe('application/wasm');
   });
 });
