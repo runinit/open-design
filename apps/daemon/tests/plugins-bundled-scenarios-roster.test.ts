@@ -48,6 +48,8 @@ const SIBLINGS = new Map<string, { taskKind: string }>([
   ['od-react-export',     { taskKind: 'tune-collab' }],
   ['od-nextjs-export',    { taskKind: 'tune-collab' }],
   ['od-vue-export',       { taskKind: 'tune-collab' }],
+  ['od-dioxus-export',    { taskKind: 'tune-collab' }],
+  ['od-rustui-export',    { taskKind: 'tune-collab' }],
 ]);
 
 const INTERNAL = new Map<string, { taskKind: string }>([

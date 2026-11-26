@@ -12,7 +12,7 @@
     "description": "Official OpenDesign plugin registry seed. The generated public catalog is served from open-design.ai/marketplace.",
     "version": "0.1.0",
     "generatedFrom": "plugins/_official",
-    "bundledPreinstallCount": 419
+    "bundledPreinstallCount": 421
   },
   "plugins": [
     {
@@ -9741,6 +9741,37 @@
       "taskKind": "tune-collab"
     },
     {
+      "name": "open-design/od-dioxus-export",
+      "title": "Export to Dioxus",
+      "version": "0.1.0",
+      "source": "github:nexu-io/open-design@main/plugins/_official/scenarios/od-dioxus-export",
+      "publisher": {
+        "id": "open-design",
+        "url": "https://open-design.ai"
+      },
+      "capabilitiesSummary": [
+        "prompt:inject",
+        "fs:read",
+        "fs:write"
+      ],
+      "description": "Starter downstream export plugin for turning an accepted OpenDesign artifact into a Dioxus (Rust) RSX component handoff.",
+      "tags": [
+        "scenario",
+        "first-party",
+        "export",
+        "downstream",
+        "handoff",
+        "dioxus",
+        "rust",
+        "rust-ui",
+        "rsx"
+      ],
+      "homepage": "https://github.com/nexu-io/open-design/tree/main/plugins/_official/scenarios/od-dioxus-export",
+      "license": "MIT",
+      "mode": "export",
+      "taskKind": "tune-collab"
+    },
+    {
       "name": "open-design/od-figma-migration",
       "title": "Figma migration (default scenario)",
       "version": "0.1.0",
@@ -9962,6 +9993,42 @@
         "reactjs"
       ],
       "homepage": "https://github.com/nexu-io/open-design/tree/main/plugins/_official/scenarios/od-react-export",
+      "license": "MIT",
+      "mode": "export",
+      "taskKind": "tune-collab"
+    },
+    {
+      "name": "open-design/od-rustui-export",
+      "title": "Export to Rust UI",
+      "version": "0.1.0",
+      "source": "github:nexu-io/open-design@main/plugins/_official/scenarios/od-rustui-export",
+      "publisher": {
+        "id": "open-design",
+        "url": "https://open-design.ai"
+      },
+      "capabilitiesSummary": [
+        "prompt:inject",
+        "fs:read",
+        "fs:write"
+      ],
+      "description": "Starter downstream export plugin for turning an accepted OpenDesign artifact into idiomatic Rust UI code (Leptos, Slint, Iced, GPUI, egui, Freya, or Ratatui).",
+      "tags": [
+        "scenario",
+        "first-party",
+        "export",
+        "downstream",
+        "handoff",
+        "rust",
+        "rust-ui",
+        "leptos",
+        "slint",
+        "iced",
+        "gpui",
+        "egui",
+        "freya",
+        "ratatui"
+      ],
+      "homepage": "https://github.com/nexu-io/open-design/tree/main/plugins/_official/scenarios/od-rustui-export",
       "license": "MIT",
       "mode": "export",
       "taskKind": "tune-collab"
