@@ -61,7 +61,8 @@ export async function runDesignExtract(opts: DesignExtractOptions): Promise<Desi
     if (entry.size > largeFileBytes) continue;
     const lang = entry.language;
     if (lang !== 'css' && lang !== 'scss' && lang !== 'ts' && lang !== 'tsx' &&
-        lang !== 'js' && lang !== 'jsx' && lang !== 'html' && lang !== 'json') {
+        lang !== 'js' && lang !== 'jsx' && lang !== 'html' && lang !== 'json' &&
+        lang !== 'rs' && lang !== 'slint') {
       continue;
     }
     const abs = path.join(repoPath, entry.path);

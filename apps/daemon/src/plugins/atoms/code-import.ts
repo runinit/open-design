@@ -10,20 +10,27 @@
 //   - a budget (`OD_CODE_IMPORT_BUDGET_MS`, default 60s) so monorepos
 //     don't burn an entire run on import;
 //   - the standard skip-list (node_modules, .git, .next, dist, build,
-//     out, .turbo, .pnpm-store) — recorded under
+//     out, target, .turbo, .pnpm-store) — recorded under
 //     `code/index.json.skipped[]` with a reason so the human can audit;
 //   - the §11.5.1 patch-safety contract via lightweight framework
-//     detection (next / vite / remix / astro / sveltekit / cra /
-//     custom).
+//     detection (JS/TS and Rust UI frameworks).
 
 import path from 'node:path';
 import { promises as fsp } from 'node:fs';
+import {
+  detectRustStyleSystem,
+  detectRustUiFramework,
+  readCargoManifest,
+  type CargoManifestSummary,
+  type RustStyleSystem,
+  type RustUiFramework,
+} from './cargo-manifest.js';
 
 export interface CodeImportFileEntry {
   path:     string;
   size:     number;
-  language: 'ts' | 'tsx' | 'js' | 'jsx' | 'css' | 'scss' | 'json' | 'html' | 'md' | 'other';
-  // Lightweight import edges (regex-extracted from `from '…'`). The
+  language: 'ts' | 'tsx' | 'js' | 'jsx' | 'css' | 'scss' | 'json' | 'html' | 'md' | 'rs' | 'toml' | 'slint' | 'wgsl' | 'other';
+  // Lightweight import edges (regex-extracted, not a syntax tree). The
   // pass is heuristic: we accept false positives (commented imports
   // sneak through) and document the limitation in the SKILL.md
   // fragment so the agent doesn't treat the list as authoritative.
@@ -38,11 +45,12 @@ export interface CodeImportSkipped {
 export interface CodeImportIndex {
   files:    CodeImportFileEntry[];
   skipped:  CodeImportSkipped[];
-  framework: 'next' | 'vite' | 'remix' | 'astro' | 'sveltekit' | 'cra' | 'custom' | 'unknown';
-  packageManager: 'pnpm' | 'npm' | 'yarn' | 'bun' | 'unknown';
+  framework: 'next' | 'vite' | 'remix' | 'astro' | 'sveltekit' | 'cra' | 'custom' | 'unknown' | RustUiFramework;
+  packageManager: 'pnpm' | 'npm' | 'yarn' | 'bun' | 'cargo' | 'unknown';
   packageJson?: { name?: string; version?: string; dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
-  styleSystem: 'tailwind' | 'css' | 'styled-components' | 'emotion' | 'unknown';
-  routes?: { kind: 'next-app' | 'next-pages' | 'react-router' | 'vite-router' | 'sveltekit' | 'unknown' };
+  cargoToml?: CargoManifestSummary;
+  styleSystem: 'styled-components' | 'emotion' | 'unknown' | RustStyleSystem;
+  routes?: { kind: 'next-app' | 'next-pages' | 'react-router' | 'vite-router' | 'sveltekit' | 'dioxus-router' | 'leptos-router' | 'unknown' };
   walkedAt: string;
   walkBudgetMs: number;
 }
@@ -77,6 +85,7 @@ const SKIPLIST = new Set([
   '.parcel-cache',
   'dist',
   'build',
+  'target',
   'out',
   'coverage',
   '.vercel',
@@ -98,6 +107,10 @@ const LANG_EXT: Record<string, CodeImportFileEntry['language']> = {
   '.htm':  'html',
   '.md':   'md',
   '.mdx':  'md',
+  '.rs':    'rs',
+  '.toml':  'toml',
+  '.slint': 'slint',
+  '.wgsl':  'wgsl',
 };
 
 const IMPORT_RE = /^\s*import\s+(?:[^'"`]+\sfrom\s+)?['"]([^'"]+)['"]/gm;
@@ -114,11 +127,17 @@ export async function runCodeImport(opts: CodeImportRunOptions): Promise<CodeImp
     throw new Error(`code-import: repoPath ${repoPath} is not a directory`);
   }
 
-  const pkg = await readPackageJson(repoPath);
-  const framework = detectFramework(repoPath, pkg);
-  const packageManager = await detectPackageManager(repoPath);
-  const styleSystem = detectStyleSystem(pkg);
-  const routes = await detectRoutes(repoPath, framework);
+  const [pkg, cargo] = await Promise.all([readPackageJson(repoPath), readCargoManifest(repoPath)]);
+  const jsFramework = detectFramework(pkg);
+  // A package.json with tool scripts (e.g. Tailwind) does not own the app.
+  const cargoOwnsApp = jsFramework === 'unknown' && cargo !== undefined;
+  const framework = cargoOwnsApp ? detectRustUiFramework(cargo) ?? 'unknown' : jsFramework;
+  const packageManager = cargoOwnsApp ? 'cargo' : await detectPackageManager(repoPath);
+  const jsStyle = detectStyleSystem(pkg);
+  const styleSystem = cargoOwnsApp
+    ? await detectRustStyleSystem(repoPath, cargo, jsStyle === 'tailwind') ?? jsStyle
+    : jsStyle;
+  let routes = await detectRoutes(repoPath, framework, cargo);
 
   const files: CodeImportFileEntry[] = [];
   const skipped: CodeImportSkipped[] = [];
@@ -170,11 +189,17 @@ export async function runCodeImport(opts: CodeImportRunOptions): Promise<CodeImp
       };
       if (stat.size > largeFileBytes) {
         skipped.push({ path: rel, reason: 'large-file' });
-      } else if (lang === 'ts' || lang === 'tsx' || lang === 'js' || lang === 'jsx') {
+      } else if (lang === 'ts' || lang === 'tsx' || lang === 'js' || lang === 'jsx' || lang === 'rs' || lang === 'slint') {
         try {
           const text = await fsp.readFile(abs, 'utf8');
-          const imports = extractImports(text);
+          const imports = lang === 'rs' ? extractRustImports(text)
+            : lang === 'slint' ? extractSlintImports(text)
+            : extractImports(text);
           if (imports.length > 0) fileEntry.imports = imports;
+          if (lang === 'rs' && !routes) {
+            if (framework === 'dioxus' && hasRoutableDerive(text)) routes = { kind: 'dioxus-router' };
+            if (framework === 'leptos' && /<Routes\b/.test(text)) routes = { kind: 'leptos-router' };
+          }
         } catch {
           // best-effort; skip imports[]
         }
@@ -193,6 +218,7 @@ export async function runCodeImport(opts: CodeImportRunOptions): Promise<CodeImp
     walkBudgetMs: budgetMs,
   };
   if (pkg) index.packageJson = pkg;
+  if (cargo) index.cargoToml = cargo;
   if (routes) index.routes = routes;
 
   // Persist under cwd.
@@ -212,7 +238,7 @@ async function readPackageJson(repoPath: string): Promise<CodeImportIndex['packa
   }
 }
 
-function detectFramework(_repoPath: string, pkg: CodeImportIndex['packageJson']): CodeImportIndex['framework'] {
+function detectFramework(pkg: CodeImportIndex['packageJson']): Exclude<CodeImportIndex['framework'], RustUiFramework> {
   const deps = { ...(pkg?.dependencies ?? {}), ...(pkg?.devDependencies ?? {}) };
   if (deps['next'])              return 'next';
   if (deps['@sveltejs/kit'])     return 'sveltekit';
@@ -243,6 +269,7 @@ function detectStyleSystem(pkg: CodeImportIndex['packageJson']): CodeImportIndex
 async function detectRoutes(
   repoPath: string,
   framework: CodeImportIndex['framework'],
+  cargo: CargoManifestSummary | undefined,
 ): Promise<CodeImportIndex['routes']> {
   if (framework === 'next') {
     if (await pathExists(path.join(repoPath, 'app'))) return { kind: 'next-app' };
@@ -253,6 +280,12 @@ async function detectRoutes(
   }
   if (framework === 'sveltekit') return { kind: 'sveltekit' };
   if (framework === 'remix' || framework === 'vite') return { kind: 'vite-router' };
+  if (cargo) {
+    const deps = [cargo.dependencies, cargo.devDependencies, cargo.workspaceDependencies];
+    const has = (name: string) => deps.some((table) => table && Object.hasOwn(table, name));
+    if (framework === 'dioxus' && has('dioxus-router')) return { kind: 'dioxus-router' };
+    if (framework === 'leptos' && (has('leptos_router') || has('leptos-router'))) return { kind: 'leptos-router' };
+  }
   return undefined;
 }
 
@@ -273,4 +306,29 @@ function extractImports(text: string): string[] {
     out.push(spec);
   }
   return out;
+}
+
+function extractRustImports(text: string): string[] {
+  const edges = new Set<string>();
+  // Match declaration lines rather than scanning ahead to a later statement's
+  // semicolon. Keep grouped paths as a single edge; this is not a Rust parser.
+  for (const [, kind, body] of text.matchAll(/^[ \t]*(?:pub(?:\([^()\r\n]*\))?[ \t]+)?(use|mod)[ \t]+([^\s;][^;\r\n]*);/gm)) {
+    const spec = body!.trim();
+    if (kind === 'use' || /^(?:r#)?[A-Za-z_]\w*$/.test(spec)) edges.add(spec);
+  }
+  return [...edges];
+}
+
+function extractSlintImports(text: string): string[] {
+  return [...new Set(Array.from(
+    text.matchAll(/^[ \t]*import\s*\{[^{}]*\}\s*from\s+(['"])([^'"\r\n]+)\1\s*;/gm),
+    (match) => match[2]!,
+  ))];
+}
+
+function hasRoutableDerive(text: string): boolean {
+  for (const [, traits] of text.matchAll(/#\s*\[\s*derive\s*\(([^()[\]]*)\)\s*\]/g)) {
+    if (/\bRoutable\b/.test(traits!)) return true;
+  }
+  return false;
 }

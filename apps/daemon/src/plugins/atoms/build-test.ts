@@ -8,15 +8,16 @@
 // (`build.passing`, `tests.passing`, plus the legacy `critique.score`).
 //
 // The runner is intentionally framework-agnostic — it prefers the
-// declared override, falls back to scripts inside `package.json`,
+// declared override, falls back to package.json scripts or Cargo defaults,
 // and otherwise emits a `tests: 'skipped'` outcome with an explicit
 // reason so the agent doesn't claim success on a project it never
 // actually tested.
 
 import path from 'node:path';
-import { promises as fsp } from 'node:fs';
+import { constants, promises as fsp } from 'node:fs';
 import { spawn, type SpawnOptions } from 'node:child_process';
 import type { UntilSignals } from '../until.js';
+import { detectRustUiFramework, readCargoManifest } from './cargo-manifest.js';
 
 export type BuildTestStatus = 'passing' | 'failing' | 'skipped';
 
@@ -56,6 +57,8 @@ export interface BuildTestRunOptions {
   // Pluggable child-process spawner so unit tests don't actually
   // shell out. Production passes node:child_process.spawn.
   spawnFn?: (cmd: string, args: string[], opts: SpawnOptions) => ReturnType<typeof spawn>;
+  // Injectable executable lookup for Dioxus command inference.
+  hasBinaryFn?: (bin: string) => Promise<boolean>;
 }
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -63,9 +66,14 @@ const DEFAULT_LOG_BUDGET = 1 * 1024 * 1024;
 
 export async function runBuildTest(opts: BuildTestRunOptions): Promise<BuildTestReport> {
   const cwd = path.resolve(opts.cwd);
-  const inferred = await inferCommands(cwd);
-  const buildCmd = opts.buildCommand !== undefined ? opts.buildCommand : inferred.build;
-  const testCmd  = opts.testCommand  !== undefined ? opts.testCommand  : inferred.test;
+  const inferred = opts.buildCommand === undefined || opts.testCommand === undefined
+    ? await inferCommands(
+      cwd,
+      opts.buildCommand === undefined ? opts.hasBinaryFn ?? ((bin) => hasBinary(cwd, bin)) : undefined,
+    )
+    : null;
+  const buildCmd = opts.buildCommand !== undefined ? opts.buildCommand : inferred?.build;
+  const testCmd  = opts.testCommand  !== undefined ? opts.testCommand  : inferred?.test;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const logBudget = opts.logBudgetBytes ?? DEFAULT_LOG_BUDGET;
 
@@ -76,7 +84,7 @@ export async function runBuildTest(opts: BuildTestRunOptions): Promise<BuildTest
     timeoutMs,
     logBudget,
     spawnFn: opts.spawnFn,
-    skipReason: 'no build / typecheck command resolved (set --build-command or add `typecheck` to package.json scripts)',
+    skipReason: 'no build / typecheck command resolved (set --build-command, define a build/typecheck script in package.json, or use a Cargo.toml project)',
   });
   const tests = await runCommandOrSkip({
     label: 'tests',
@@ -85,7 +93,7 @@ export async function runBuildTest(opts: BuildTestRunOptions): Promise<BuildTest
     timeoutMs,
     logBudget,
     spawnFn: opts.spawnFn,
-    skipReason: 'no test command resolved (set --test-command or add `test` to package.json scripts)',
+    skipReason: 'no test command resolved (set --test-command, define a test script in package.json, or use a Cargo.toml project)',
   });
 
   const signals = computeSignals({ build, tests });
@@ -131,26 +139,49 @@ interface InferredCommands {
   test:  string | null;
 }
 
-async function inferCommands(cwd: string): Promise<InferredCommands> {
+async function inferCommands(cwd: string, hasBinaryFn: BuildTestRunOptions['hasBinaryFn']): Promise<InferredCommands> {
   try {
     const raw = await fsp.readFile(path.join(cwd, 'package.json'), 'utf8');
     const pkg = JSON.parse(raw) as { scripts?: Record<string, string> };
     const scripts = pkg.scripts ?? {};
-    const pmRunner = await detectPackageManager(cwd);
     const buildScript = scripts.typecheck ?? scripts.build ?? null;
     const testScript  = scripts.test ?? null;
-    return {
-      build: buildScript ? `${pmRunner} run ${pickScriptName(scripts, ['typecheck', 'build'])}` : null,
-      test:  testScript  ? `${pmRunner} run test`                                                : null,
-    };
+    if (buildScript || testScript) {
+      const pmRunner = await detectPackageManager(cwd);
+      return {
+        build: buildScript ? `${pmRunner} run ${scripts.typecheck ? 'typecheck' : 'build'}` : null,
+        test:  testScript  ? `${pmRunner} run test` : null,
+      };
+    }
   } catch {
-    return { build: null, test: null };
+    // Missing or unreadable package.json does not rule out Cargo.
   }
+  const cargo = await readCargoManifest(cwd);
+  if (!cargo) return { build: null, test: null };
+  const dxConfig = await fsp.stat(path.join(cwd, 'Dioxus.toml')).catch(() => undefined);
+  const dioxus = detectRustUiFramework(cargo) === 'dioxus' || dxConfig?.isFile();
+  return {
+    build: dioxus && await hasBinaryFn?.('dx') ? 'dx check' : 'cargo check --all-targets',
+    test: 'cargo test',
+  };
 }
 
-function pickScriptName(scripts: Record<string, string>, preferred: string[]): string {
-  for (const name of preferred) if (scripts[name]) return name;
-  return preferred[0]!;
+async function hasBinary(cwd: string, bin: string): Promise<boolean> {
+  const names = process.platform === 'win32' ? [bin + '.exe', bin] : [bin];
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = path.resolve(cwd, dir, name);
+      try {
+        if (!(await fsp.stat(candidate)).isFile()) continue;
+        await fsp.access(candidate, constants.X_OK);
+        return true;
+      } catch {
+        // Keep looking when the candidate is absent or not executable.
+      }
+    }
+  }
+  return false;
 }
 
 async function detectPackageManager(cwd: string): Promise<'pnpm' | 'npm' | 'yarn'> {

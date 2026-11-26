@@ -80,10 +80,15 @@ const SHELL_BASENAMES = new Set([
   'theme.ts', 'theme.tsx',
   'globals.css', 'global.css',
   'tokens.css', 'design-tokens.css',
+  'main.rs', 'lib.rs', 'app.rs', 'theme.rs',
+  'Cargo.toml', 'Dioxus.toml', 'Trunk.toml',
+  'app.slint', 'main.slint', 'theme.slint',
 ]);
 
-const ROUTE_DIR_HINT = /(?:^|\/)(?:app|pages)\//;
+const JS_ROUTE_DIR_HINT = /(?:^|\/)(?:app|pages)\//;
+const ROUTE_DIR_HINT = /(?:^|\/)(?:app|pages|views|routes|screens)\//;
 const ROUTE_BASENAME = /^(?:page|index|route)\.[tj]sx?$/;
+const RUST_UI_SOURCE = /\.(?:rs|slint)$/i;
 
 const SHARED_DIR_HINT = /(?:^|\/)(?:hooks|lib|utils|providers|context|store|stores|services|api|shared|common)\//;
 
@@ -145,9 +150,13 @@ function classifyOwnership(index: CodeImportIndex): OwnershipEntry[] {
 function classifyOne(file: string): OwnershipTier {
   const base = path.posix.basename(file);
   if (SHELL_BASENAMES.has(base)) return 'shell';
-  if (ROUTE_DIR_HINT.test(file) && ROUTE_BASENAME.test(base)) return 'route';
+  if (RUST_UI_SOURCE.test(base)) {
+    if (COMPONENT_DIR_HINT.test(file)) return 'leaf';
+    if (ROUTE_DIR_HINT.test(file)) return 'route';
+  }
+  if (JS_ROUTE_DIR_HINT.test(file) && ROUTE_BASENAME.test(base)) return 'route';
   // Layout files in the App Router that aren't in SHELL_BASENAMES list:
-  if (ROUTE_DIR_HINT.test(file) && /^layout\.[tj]sx?$/.test(base)) return 'shell';
+  if (JS_ROUTE_DIR_HINT.test(file) && /^layout\.[tj]sx?$/.test(base)) return 'shell';
   if (SHARED_DIR_HINT.test(file)) return 'shared';
   if (COMPONENT_DIR_HINT.test(file)) return 'leaf';
   // Files at the repo root that aren't shell are usually config — keep them
@@ -185,7 +194,9 @@ function composeSteps(args: {
   // Step 1..N: per-leaf-component step (one step per leaf file in
   // the components/ tree). Each step bundles the leaf file with any
   // sibling stylesheet of the same basename.
-  const leafFiles = args.ownership.filter((o) => o.layer === 'leaf' && /\.(?:tsx|jsx|ts|js|vue|svelte)$/.test(o.file));
+  const leafFiles = args.ownership.filter(
+    (o) => o.layer === 'leaf' && (RUST_UI_SOURCE.test(o.file) || /\.(?:tsx|jsx|ts|js|vue|svelte)$/.test(o.file)),
+  );
   for (const f of leafFiles) {
     const sibling = findSiblingStylesheet(args.index, f.file);
     const files = sibling ? [f.file, sibling] : [f.file];
