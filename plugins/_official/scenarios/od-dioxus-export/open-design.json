@@ -1,0 +1,158 @@
+{
+  "$schema": "https://open-design.ai/schemas/plugin.v1.json",
+  "specVersion": "1.0.0",
+  "name": "od-dioxus-export",
+  "title": "Export to Dioxus",
+  "title_i18n": {
+    "en": "Export to Dioxus",
+    "zh-CN": "导出到 Dioxus",
+    "zh-TW": "匯出到 Dioxus",
+    "ja": "Dioxus へエクスポート",
+    "ko": "Dioxus로 내보내기",
+    "de": "Nach Dioxus exportieren",
+    "fr": "Exporter vers Dioxus",
+    "ru": "Экспорт в Dioxus",
+    "es": "Exportar a Dioxus",
+    "pt-BR": "Exportar para Dioxus",
+    "it": "Esporta in Dioxus",
+    "vi": "Xuất sang Dioxus",
+    "pl": "Eksport do Dioxus",
+    "id": "Ekspor ke Dioxus",
+    "nl": "Naar Dioxus exporteren",
+    "ar": "تصدير إلى Dioxus",
+    "tr": "Dioxus’a dışa aktar",
+    "uk": "Експорт у Dioxus"
+  },
+  "version": "0.1.0",
+  "publishedAt": "2026-11-26T22:15:06Z",
+  "description": "Starter downstream export plugin for turning an accepted OpenDesign artifact into a Dioxus (Rust) RSX component handoff.",
+  "description_i18n": {
+    "en": "Starter downstream export plugin for turning an accepted OpenDesign artifact into a Dioxus (Rust) RSX component handoff.",
+    "zh-CN": "入门级下游导出插件：把已 accept 的 OpenDesign 产物转成 Dioxus (Rust) RSX 组件交付。",
+    "zh-TW": "入門級下游匯出外掛：把已 accept 的 OpenDesign 產物轉成 Dioxus (Rust) RSX 元件交付。",
+    "ja": "受理済みの OpenDesign アーティファクトを Dioxus (Rust) RSX コンポーネントのハンドオフへ変換する、入門用ダウンストリームエクスポートプラグイン。",
+    "ko": "수락된 OpenDesign 산출물을 Dioxus (Rust) RSX 컴포넌트 핸드오프로 변환하는 입문용 다운스트림 익스포트 플러그인.",
+    "de": "Einsteiger-Downstream-Export: macht aus einem akzeptierten Open-Design-Artefakt eine Dioxus (Rust) RSX-Komponenten-Übergabe.",
+    "fr": "Plugin d'export downstream de démarrage pour transformer un artefact OpenDesign accepté en handoff de composant Dioxus (Rust) RSX.",
+    "ru": "Стартовый downstream-экспорт-плагин: превращает принятый артефакт OpenDesign в передачу Dioxus (Rust) RSX-компонента.",
+    "es": "Plugin de exportación downstream inicial para convertir un artefacto aceptado de OpenDesign en un handoff de componente Dioxus (Rust) RSX.",
+    "pt-BR": "Plugin de exportação downstream inicial para transformar um artefato aceito do OpenDesign em handoff de componente Dioxus (Rust) RSX.",
+    "it": "Plugin di export downstream iniziale per trasformare un artefatto OpenDesign accettato in un handoff di componente Dioxus (Rust) RSX.",
+    "vi": "Plugin xuất downstream khởi đầu, chuyển artifact OpenDesign đã accept thành bàn giao component Dioxus (Rust) RSX.",
+    "pl": "Startowa wtyczka eksportu downstream: zamienia zaakceptowany artefakt OpenDesign w handoff komponentu Dioxus (Rust) RSX.",
+    "id": "Plugin ekspor downstream pemula untuk mengubah artifact OpenDesign yang diterima menjadi handoff komponen Dioxus (Rust) RSX.",
+    "nl": "Starter-downstream-exportplug-in: zet een geaccepteerd OpenDesign-artefact om naar een Dioxus (Rust) RSX-component-overdracht.",
+    "ar": "إضافة تصدير لاحق تمهيدية تحوّل عنصر OpenDesign المقبول إلى تسليم مكوّن Dioxus (Rust) RSX.",
+    "tr": "Kabul edilmiş bir OpenDesign çıktısını Dioxus (Rust) RSX bileşeni devrine dönüştüren başlangıç downstream dışa aktarma eklentisi.",
+    "uk": "Стартовий downstream-плагін експорту: перетворює прийнятий артефакт OpenDesign на передачу Dioxus (Rust) RSX-компонента."
+  },
+  "license": "MIT",
+  "author": {
+    "name": "OpenDesign",
+    "url": "https://github.com/nexu-io"
+  },
+  "homepage": "https://github.com/nexu-io/open-design/tree/main/plugins/_official/scenarios/od-dioxus-export",
+  "tags": [
+    "scenario",
+    "first-party",
+    "export",
+    "downstream",
+    "handoff",
+    "dioxus",
+    "rust",
+    "rust-ui",
+    "rsx"
+  ],
+  "compat": {
+    "agentSkills": [
+      {
+        "path": "./SKILL.md"
+      }
+    ]
+  },
+  "od": {
+    "kind": "scenario",
+    "taskKind": "tune-collab",
+    "scenario": "downstream-export",
+    "mode": "export",
+    "pipeline": {
+      "stages": [
+        {
+          "id": "handoff",
+          "atoms": [
+            "handoff"
+          ]
+        }
+      ]
+    },
+    "capabilities": [
+      "prompt:inject",
+      "fs:read",
+      "fs:write"
+    ],
+    "useCase": {
+      "query": {
+        "en": "Export the accepted OpenDesign artifact to idiomatic Dioxus Rust components using #[component] and rsx!. Preserve DESIGN.md tokens, use typed props and reactive signals where needed, and include Cargo.toml and Dioxus.toml integration notes.",
+        "zh-CN": "将已确认的 OpenDesign 产物导出为使用 #[component] 和 rsx! 的地道 Dioxus Rust 组件。保留 DESIGN.md 设计令牌，按需使用强类型 props 和响应式 signals，并附上 Cargo.toml 和 Dioxus.toml 集成说明。"
+      },
+      "exampleOutputs": []
+    },
+    "inputs": [
+      {
+        "name": "componentName",
+        "type": "string",
+        "required": false,
+        "label": "Component name",
+        "placeholder": "LandingHero"
+      },
+      {
+        "name": "dioxusVersion",
+        "type": "select",
+        "required": false,
+        "label": "Dioxus version",
+        "options": [
+          "0.7",
+          "0.6"
+        ],
+        "default": "0.7"
+      },
+      {
+        "name": "styling",
+        "type": "select",
+        "required": false,
+        "label": "Styling",
+        "options": [
+          "Tailwind CSS v4",
+          "CSS stylesheet (asset!)",
+          "Inline styles"
+        ],
+        "default": "Tailwind CSS v4"
+      },
+      {
+        "name": "componentKit",
+        "type": "select",
+        "required": false,
+        "label": "Component kit",
+        "options": [
+          "Plain rsx! (no extra kit)",
+          "rust-ui",
+          "dioxus-primitives"
+        ],
+        "default": "Plain rsx! (no extra kit)"
+      },
+      {
+        "name": "platform",
+        "type": "select",
+        "required": false,
+        "label": "Target platform",
+        "options": [
+          "Web + Desktop (cross-platform)",
+          "Web (WASM)",
+          "Desktop",
+          "Fullstack"
+        ],
+        "default": "Web + Desktop (cross-platform)"
+      }
+    ]
+  }
+}
