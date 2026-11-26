@@ -25,6 +25,7 @@ import {
 import { parseFrontmatter } from './frontmatter.js';
 import type { FrontmatterObject, FrontmatterValue } from './frontmatter.js';
 import { extractSwiftColors } from './swift-colors.js';
+import { extractRustColors } from './rust-colors.js';
 import { workspaceTeamDesignSystemBindingResourceId } from './workspace-team-binding.js';
 import {
   ensureWorkspaceResource,
@@ -4272,6 +4273,8 @@ function extractSwatches(raw: string): string[] {
   // captured ColorSystem.swift or a DESIGN.md that quotes it would otherwise
   // yield no swatches. Inline hex forms above still win in pickSwatchRow.
   for (const token of extractSwiftColors(raw)) push(token.name, token.hex);
+  // Form E: Rust UI color declarations (GPUI, Iced, egui, Slint), converted to hex.
+  for (const token of extractRustColors(raw)) push(token.name, token.hex);
   if (colors.length === 0) return [];
   return pickSwatchRow(colors).values;
 }
