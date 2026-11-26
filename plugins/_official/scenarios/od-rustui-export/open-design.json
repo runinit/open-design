@@ -1,0 +1,143 @@
+{
+  "$schema": "https://open-design.ai/schemas/plugin.v1.json",
+  "specVersion": "1.0.0",
+  "name": "od-rustui-export",
+  "title": "Export to Rust UI",
+  "title_i18n": {
+    "en": "Export to Rust UI",
+    "zh-CN": "导出到 Rust UI",
+    "zh-TW": "匯出到 Rust UI",
+    "ja": "Rust UI へエクスポート",
+    "ko": "Rust UI로 내보내기",
+    "de": "Nach Rust UI exportieren",
+    "fr": "Exporter vers Rust UI",
+    "ru": "Экспорт в Rust UI",
+    "es": "Exportar a Rust UI",
+    "pt-BR": "Exportar para Rust UI",
+    "it": "Esporta in Rust UI",
+    "vi": "Xuất sang Rust UI",
+    "pl": "Eksport do Rust UI",
+    "id": "Ekspor ke Rust UI",
+    "nl": "Naar Rust UI exporteren",
+    "ar": "تصدير إلى Rust UI",
+    "tr": "Rust arayüzü'e dışa aktar",
+    "uk": "Експорт у Rust UI"
+  },
+  "version": "0.1.0",
+  "publishedAt": "2026-11-26T21:15:00Z",
+  "description": "Starter downstream export plugin for turning an accepted OpenDesign artifact into idiomatic Rust UI code (Leptos, Slint, Iced, GPUI, egui, Freya, or Ratatui).",
+  "description_i18n": {
+    "en": "Starter downstream export plugin for turning an accepted OpenDesign artifact into idiomatic Rust UI code (Leptos, Slint, Iced, GPUI, egui, Freya, or Ratatui).",
+    "zh-CN": "入门级下游导出插件：将已确认的 OpenDesign 产物转化为符合目标框架惯用写法的 Rust UI 代码。",
+    "zh-TW": "入門級下游匯出外掛：將已確認的 OpenDesign 成果轉成符合目標框架慣用寫法的 Rust UI 程式碼。",
+    "ja": "承認済みの OpenDesign 成果物を、対象フレームワークの作法に沿った Rust UI コードに変換する入門向けエクスポートプラグインです。",
+    "ko": "승인된 OpenDesign 산출물을 대상 프레임워크의 관례에 맞는 Rust UI 코드로 변환하는 입문용 내보내기 플러그인입니다.",
+    "de": "Ein Einstiegsplugin für den Export eines abgenommenen OpenDesign-Artefakts in idiomatischen Rust-UI-Code.",
+    "fr": "Plugin d’export de base pour convertir un livrable OpenDesign approuvé en code d’interface Rust idiomatique.",
+    "ru": "Стартовый плагин экспорта утверждённого артефакта OpenDesign в идиоматический код интерфейса на Rust.",
+    "es": "Complemento inicial para exportar un artefacto aprobado de OpenDesign a código idiomático de interfaz en Rust.",
+    "pt-BR": "Plugin inicial de exportação para converter um artefato aprovado do OpenDesign em código idiomático de interface em Rust.",
+    "it": "Plugin di base per esportare un artefatto OpenDesign approvato in codice idiomatico per interfacce Rust.",
+    "vi": "Plugin xuất cơ bản để chuyển sản phẩm OpenDesign đã được duyệt thành mã giao diện Rust theo quy ước của framework đích.",
+    "pl": "Wtyczka na start do eksportowania zatwierdzonego artefaktu OpenDesign do idiomatycznego kodu interfejsu w Rust.",
+    "id": "Plugin ekspor dasar untuk mengubah artefak OpenDesign yang disetujui menjadi kode UI Rust yang idiomatis.",
+    "nl": "Een basisplug-in om een goedgekeurd OpenDesign-artefact te exporteren naar idiomatische Rust-UI-code.",
+    "ar": "إضافة تصدير تمهيدية تحوّل مخرج OpenDesign المعتمد إلى شيفرة واجهة Rust تتبع أساليب إطار العمل المستهدف.",
+    "tr": "Onaylanmış bir OpenDesign çıktısını hedef çerçevenin kullanım kalıplarına uygun Rust arayüz koduna dönüştüren başlangıç eklentisi.",
+    "uk": "Початковий плагін для експорту схваленого артефакту OpenDesign в ідіоматичний код інтерфейсу на Rust."
+  },
+  "license": "MIT",
+  "author": {
+    "name": "OpenDesign",
+    "url": "https://github.com/nexu-io"
+  },
+  "homepage": "https://github.com/nexu-io/open-design/tree/main/plugins/_official/scenarios/od-rustui-export",
+  "tags": [
+    "scenario",
+    "first-party",
+    "export",
+    "downstream",
+    "handoff",
+    "rust",
+    "rust-ui",
+    "leptos",
+    "slint",
+    "iced",
+    "gpui",
+    "egui",
+    "freya",
+    "ratatui"
+  ],
+  "compat": {
+    "agentSkills": [
+      {
+        "path": "./SKILL.md"
+      }
+    ]
+  },
+  "od": {
+    "kind": "scenario",
+    "taskKind": "tune-collab",
+    "scenario": "downstream-export",
+    "mode": "export",
+    "pipeline": {
+      "stages": [
+        {
+          "id": "handoff",
+          "atoms": [
+            "handoff"
+          ]
+        }
+      ]
+    },
+    "capabilities": [
+      "prompt:inject",
+      "fs:read",
+      "fs:write"
+    ],
+    "useCase": {
+      "query": {
+        "en": "Translate the accepted OpenDesign artifact and its DESIGN.md tokens into the selected Rust UI framework. Preserve layout and interactions, bind tokens to the target theme, and include integration notes.",
+        "zh-CN": "将已确认的 OpenDesign 产物及其 DESIGN.md 设计令牌转换为所选 Rust UI 框架的代码。保留布局和交互，将设计令牌绑定到目标主题，并提供集成说明。"
+      },
+      "exampleOutputs": []
+    },
+    "inputs": [
+      {
+        "name": "framework",
+        "type": "select",
+        "required": false,
+        "label": "Rust UI framework",
+        "options": [
+          "Leptos",
+          "Slint",
+          "Iced",
+          "GPUI",
+          "egui",
+          "Freya",
+          "Ratatui"
+        ],
+        "default": "Leptos"
+      },
+      {
+        "name": "componentName",
+        "type": "string",
+        "required": false,
+        "label": "Component / View name",
+        "placeholder": "DashboardShell"
+      },
+      {
+        "name": "tokenStrategy",
+        "type": "select",
+        "required": false,
+        "label": "Design token strategy",
+        "options": [
+          "Native theme module (theme.rs / palette.slint)",
+          "CSS / Tailwind tokens",
+          "Inline constants"
+        ],
+        "default": "Native theme module (theme.rs / palette.slint)"
+      }
+    ]
+  }
+}
