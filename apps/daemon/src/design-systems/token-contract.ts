@@ -141,15 +141,15 @@ const SCHEMA_NAMES = new Set(TOKEN_SCHEMA.map((spec) => spec.name));
 
 export function buildDesignTokenContract(input: {
   sourceTokens: SourceDesignToken[];
+  // Inferred evidence only fills roles with no usable primary source token.
+  supplementalSourceTokens?: SourceDesignToken[];
   generatedAt?: Date;
 }): DesignTokenContract {
   const generatedAt = (input.generatedAt ?? new Date()).toISOString();
-  const sourceTokens = input.sourceTokens.map((token) => ({
-    ...token,
-    name: token.name.trim(),
-    value: token.value.trim(),
-  }));
-  const bindings = TOKEN_SCHEMA.map((spec) => bindSchemaToken(spec, sourceTokens));
+  const sourceTokens = input.sourceTokens.map(trimSourceToken);
+  const supplementalSourceTokens = input.supplementalSourceTokens?.map(trimSourceToken) ?? [];
+  const bindings = TOKEN_SCHEMA.map((spec) =>
+    bindFromSource(spec, sourceTokens) ?? bindFromSource(spec, supplementalSourceTokens) ?? bindFallback(spec));
   const tokensCss = renderDesignTokenContractCss(bindings);
   const selfCheck = validateDesignTokenOutputs({ tokensCss });
   const report = buildReport(bindings, generatedAt, selfCheck);
@@ -207,7 +207,11 @@ export function buildReportWithSelfCheck(
   return buildReport(report.tokens, report.generatedAt, selfCheck);
 }
 
-function bindSchemaToken(spec: TokenSpec, sourceTokens: readonly SourceDesignToken[]): DesignTokenBinding {
+function trimSourceToken(token: SourceDesignToken): SourceDesignToken {
+  return { ...token, name: token.name.trim(), value: token.value.trim() };
+}
+
+function bindFromSource(spec: TokenSpec, sourceTokens: readonly SourceDesignToken[]): DesignTokenBinding | undefined {
   const exact = sourceTokens.find((token) => token.name === spec.name && valueIsUsableForSchema(token.value));
   if (exact !== undefined) {
     return binding(spec, exact.value, 'high', `Exact source token ${exact.name} matched TOKEN_SCHEMA.`, sourceRefs(exact), exact.name);
@@ -227,7 +231,10 @@ function bindSchemaToken(spec: TokenSpec, sourceTokens: readonly SourceDesignTok
       );
     }
   }
+  return undefined;
+}
 
+function bindFallback(spec: TokenSpec): DesignTokenBinding {
   if (spec.layer === 'B-slot' && spec.aliasTo !== undefined) {
     return binding(spec, spec.aliasTo, 'alias', `No richer source tier found; using schema alias ${spec.aliasTo}.`, []);
   }

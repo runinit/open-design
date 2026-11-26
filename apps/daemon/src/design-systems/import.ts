@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { extractComponentsManifest } from '@open-design/contracts/design-systems/components-manifest';
 import { renderDesignTokensJson, renderTailwindV4Css } from '@open-design/contracts/design-systems/derived-token-outputs';
+import { extractRustColors } from './rust-colors.js';
 import {
   buildDesignTokenContract,
   buildReportWithSelfCheck,
@@ -65,6 +66,7 @@ type ProjectScan = {
   packageTech: string[];
   readmeExcerpt: string | undefined;
   cssVariables: CssVariable[];
+  rustColors: CssVariable[];
   tailwindSignals: string[];
   assets: AssetCandidate[];
   fonts: FileCandidate[];
@@ -120,6 +122,9 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const STYLE_EXTENSIONS = new Set(['.css', '.scss', '.sass', '.less']);
+const RUST_COLOR_EXTENSIONS = new Set(['.rs', '.slint']);
+const MAX_TOKEN_SOURCE_FILES = 80;
+const MAX_SOURCE_TOKENS = 80;
 const COMPONENT_EXTENSIONS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.rs', '.slint']);
 const ASSET_EXTENSIONS = new Set(['.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico']);
 const FONT_EXTENSIONS = new Set(['.woff', '.woff2', '.ttf', '.otf']);
@@ -159,7 +164,11 @@ export async function importLocalDesignSystemProject(
     'manifest.json',
   ];
   const designMd = renderDesignMd(id, displayName, scan);
-  const tokenContract = buildDesignTokenContract({ sourceTokens: scan.cssVariables, generatedAt: now });
+  const tokenContract = buildDesignTokenContract({
+    sourceTokens: scan.cssVariables,
+    supplementalSourceTokens: scan.rustColors,
+    generatedAt: now,
+  });
   const tokensCss = tokenContract.tokensCss;
   const componentsHtml = renderComponentsHtml(displayName, tokensCss);
   const tokenContractReport = buildReportWithSelfCheck(
@@ -224,13 +233,14 @@ async function scanProject(sourceRoot: string, isRustUiRegistry: boolean): Promi
   ]);
   const styleFiles = files
     .filter((file) => STYLE_EXTENSIONS.has(path.extname(file.absPath).toLowerCase()))
-    .slice(0, 80);
-  const cssVariables = (await Promise.all(styleFiles.map((file) => readCssVariables(file.absPath, file.relPath))))
+    .slice(0, MAX_TOKEN_SOURCE_FILES);
+  const cssVariables = (await Promise.all(styleFiles.map((file) => readCssVariables(file.absPath, normalizeRel(file.relPath)))))
     .flat()
     // Remote token values are re-emitted into preview CSS (including an inline
     // style element). Keep them inert instead of carrying HTML or URL loads over.
     .filter((token) => !isRustUiRegistry || !/[<>\\@]|\/\*|\b(?:url|src|image|(?:-webkit-)?image-set)\s*\(/i.test(token.value))
-    .slice(0, 80);
+    .slice(0, MAX_SOURCE_TOKENS);
+  const rustColors = await readRustColorVariables(files, cssVariables);
   return {
     sourceRoot,
     packageName: packageJson.name?.trim() || cargo.name,
@@ -238,6 +248,7 @@ async function scanProject(sourceRoot: string, isRustUiRegistry: boolean): Promi
     packageTech: [...new Set([...packageJson.tech, ...cargo.tech])],
     readmeExcerpt,
     cssVariables,
+    rustColors,
     tailwindSignals: await readTailwindSignals(sourceRoot),
     assets: await findAssets(sourceRoot, files),
     fonts: findFonts(sourceRoot, files),
@@ -382,6 +393,40 @@ async function readCssVariables(absPath: string, relPath: string): Promise<CssVa
   } catch {
     return [];
   }
+}
+
+async function readRustColorVariables(files: ProjectFile[], cssVariables: CssVariable[]): Promise<CssVariable[]> {
+  const remaining = MAX_SOURCE_TOKENS - cssVariables.length;
+  if (remaining <= 0) return [];
+  const rustFiles = files
+    .filter((file) => RUST_COLOR_EXTENSIONS.has(path.extname(file.relPath).toLowerCase()))
+    .slice(0, MAX_TOKEN_SOURCE_FILES);
+  const colors: CssVariable[] = [];
+  const usedNames = new Set(cssVariables.map(({ name }) => name));
+  const anonymousValues = new Set<string>();
+  let anonymousIndex = 0;
+  for (const file of rustFiles) {
+    const raw = await readFile(file.absPath, 'utf8').catch(() => undefined);
+    if (raw === undefined) continue;
+    const source = normalizeRel(file.relPath);
+    for (const token of extractRustColors(raw)) {
+      let name: string;
+      if (token.name) {
+        name = `--rust-${slugify(token.name)}`;
+        if (usedNames.has(name)) continue;
+      } else {
+        if (anonymousValues.has(token.hex)) continue;
+        anonymousValues.add(token.hex);
+        do {
+          name = `--rust-color-${++anonymousIndex}`;
+        } while (usedNames.has(name));
+      }
+      usedNames.add(name);
+      colors.push({ name, value: token.hex, source, line: token.line });
+      if (colors.length === remaining) return colors;
+    }
+  }
+  return colors;
 }
 
 async function readTailwindSignals(sourceRoot: string): Promise<string[]> {
@@ -600,7 +645,10 @@ function normalizeCraftList(value: unknown): string[] {
 }
 
 function renderDesignMd(id: string, name: string, scan: ProjectScan): string {
-  const colors = tokenCandidates(scan.cssVariables, ['color', 'accent', 'primary', 'background', 'surface', 'border'])
+  const colors = [
+    ...tokenCandidates(scan.cssVariables, ['color', 'accent', 'primary', 'background', 'surface', 'border']),
+    ...scan.rustColors,
+  ]
     .slice(0, 16)
     .map((token) => `- \`${token.name}: ${token.value}\` from \`${token.source}\``);
   const components = scan.components.map((component) => `- ${component.name}: \`${component.relPath}\``);
@@ -626,7 +674,7 @@ function renderDesignMd(id: string, name: string, scan: ProjectScan): string {
     '',
     '## Visual Tokens',
     '',
-    colors.length > 0 ? colors.join('\n') : '- No CSS custom properties were found; tokens.css uses a neutral fallback palette.',
+    colors.length > 0 ? colors.join('\n') : '- No source palette tokens were found; tokens.css uses a neutral fallback palette.',
     '',
     '## Component Signals',
     '',
@@ -650,6 +698,7 @@ function renderUsageMd(name: string, scan: ProjectScan): string {
     scan.packageDescription,
     scan.packageTech.length > 0 ? `Detected stack: ${scan.packageTech.join(', ')}` : undefined,
     scan.cssVariables.length > 0 ? `${scan.cssVariables.length} CSS custom properties found` : undefined,
+    scan.rustColors.length > 0 ? `${scan.rustColors.length} Rust/Slint color tokens found` : undefined,
     scan.components.length > 0 ? `Representative source components: ${scan.components.map((component) => component.name).join(', ')}` : undefined,
   ].filter((line): line is string => line !== undefined);
 
@@ -756,6 +805,7 @@ async function writeSourceEvidenceFiles(
   scan: ProjectScan,
   tokenContractReport: DesignTokenContractReport,
 ): Promise<string[]> {
+  const sourceTokens = [...scan.cssVariables, ...scan.rustColors];
   const sourceDir = path.join(outDir, 'source');
   const snippetsDir = path.join(sourceDir, 'snippets');
   await mkdir(snippetsDir, { recursive: true });
@@ -806,17 +856,22 @@ async function writeSourceEvidenceFiles(
       path.join(sourceDir, 'tokens.source.json'),
       `${JSON.stringify({
         schemaVersion: 1,
-        strategy: ['css-vars', ...(scan.tailwindSignals.length > 0 ? ['tailwind-config'] : [])],
-        tokenCount: scan.cssVariables.length,
+        strategy: [
+          ...(scan.cssVariables.length > 0 ? ['css-vars'] : []),
+          ...(scan.rustColors.length > 0 ? ['rust-colors'] : []),
+          ...(scan.tailwindSignals.length > 0 ? ['tailwind-config'] : []),
+        ],
+        tokenCount: sourceTokens.length,
         confidence: {
-          color: scan.cssVariables.some((token) => isColorValue(token.value)) ? 'high' : 'low',
+          color: sourceTokens.some((token) => isColorValue(token.value)) ? 'high' : 'low',
           type: scan.fonts.length > 0 ? 'medium' : 'low',
           spacing: scan.tailwindSignals.includes('spacing') ? 'medium' : 'low',
         },
-        tokens: scan.cssVariables.map((token) => ({
+        tokens: sourceTokens.map((token) => ({
           name: token.name,
           value: token.value,
           source: token.source,
+          line: token.line,
           normalizedRole: inferTokenRole(token),
         })),
       }, null, 2)}\n`,
@@ -945,6 +1000,7 @@ function renderPreviewPage(title: string, heading: string, body: string): string
 }
 
 function renderEvidenceMd(scan: ProjectScan): string {
+  const sourceTokens = [...scan.cssVariables, ...scan.rustColors];
   return [
     '# Import Evidence',
     '',
@@ -952,6 +1008,7 @@ function renderEvidenceMd(scan: ProjectScan): string {
     `- Package: ${scan.packageName === undefined ? 'not declared' : `\`${scan.packageName}\``}`,
     `- Description: ${scan.packageDescription ?? 'not declared'}`,
     `- CSS variables: ${scan.cssVariables.length}`,
+    ...(scan.rustColors.length > 0 ? [`- Rust/Slint colors: ${scan.rustColors.length}`] : []),
     `- Tailwind signals: ${scan.tailwindSignals.length > 0 ? scan.tailwindSignals.join(', ') : 'none detected'}`,
     `- Assets copied: ${scan.assets.length}`,
     `- Fonts copied: ${scan.fonts.length}`,
@@ -965,9 +1022,9 @@ function renderEvidenceMd(scan: ProjectScan): string {
     '',
     '## Token Evidence',
     '',
-    scan.cssVariables.length > 0
-      ? scan.cssVariables.slice(0, 40).map((token) => `- \`${token.name}: ${token.value}\` from \`${token.source}\``).join('\n')
-      : '- No CSS custom properties detected; normalized tokens use fallback values.',
+    sourceTokens.length > 0
+      ? sourceTokens.slice(0, 40).map((token) => `- \`${token.name}: ${token.value}\` from \`${token.source}\``).join('\n')
+      : '- No source tokens detected; normalized tokens use fallback values.',
     '',
   ].join('\n');
 }
