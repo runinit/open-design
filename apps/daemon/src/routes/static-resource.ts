@@ -1,4 +1,4 @@
-import type { Express, Response } from 'express';
+import type { Express, RequestHandler, Response } from 'express';
 import type Database from 'better-sqlite3';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -51,6 +51,7 @@ import {
 } from '../design-systems/import.js';
 import { importGitHubDesignSystemProject } from '../design-systems/github-import.js';
 import { importShadcnDesignSystemProject } from '../design-systems/shadcn-import.js';
+import { importRustUiDesignSystemProject } from '../design-systems/rustui-import.js';
 import { renderDesignSystemPreview } from '../design-systems/preview.js';
 import { renderDesignSystemShowcase } from '../design-systems/showcase.js';
 import { listPromptTemplates, readPromptTemplate } from '../media/prompt-templates.js';
@@ -1388,7 +1389,7 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
     }
   });
 
-  app.post('/api/design-systems/import/shadcn', async (req, res) => {
+  const importRegistryDesignSystem = (source: 'shadcn' | 'rust-ui'): RequestHandler => async (req, res) => {
     if (!requireLocalOrigin(req, res)) return;
     try {
       const workspaceContext = await resolveWorkspaceAuthority(req, res);
@@ -1401,14 +1402,16 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
             ? body.url
             : '';
       if (!reference.trim()) {
-        return sendApiError(res, 400, 'BAD_REQUEST', 'a shadcn registry reference is required');
+        return sendApiError(res, 400, 'BAD_REQUEST', `a ${source} registry reference is required`);
       }
       const before = await listAllDesignSystems();
       const importMode = normalizeDesignSystemImportMode(body.importMode);
       const craftApplies = normalizeDesignSystemCraftApplies(body.craftApplies);
-      const result = await importShadcnDesignSystemProject(
+      const isRustUi = source === 'rust-ui';
+      const importRegistryProject = isRustUi ? importRustUiDesignSystemProject : importShadcnDesignSystemProject;
+      const result = await importRegistryProject(
         reference,
-        path.join(PROJECT_ROOT, '.tmp'),
+        isRustUi ? path.join(RUNTIME_DATA_DIR, 'tmp') : path.join(PROJECT_ROOT, '.tmp'),
         USER_DESIGN_SYSTEMS_DIR,
         {
           ...(typeof body.name === 'string' ? { name: body.name } : {}),
@@ -1425,7 +1428,7 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
           res,
           500,
           'INTERNAL_ERROR',
-          `imported shadcn design system was not found in catalog: ${result.dir}`,
+          `imported ${source} design system was not found in catalog: ${result.dir}`,
         );
       }
       res.status(201).json(await importedDesignSystemResponse(designSystem));
@@ -1436,7 +1439,9 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
       }
       sendApiError(res, 500, 'INTERNAL_ERROR', String(err));
     }
-  });
+  };
+  app.post('/api/design-systems/import/shadcn', importRegistryDesignSystem('shadcn'));
+  app.post('/api/design-systems/import/rust-ui', importRegistryDesignSystem('rust-ui'));
 
   app.delete('/api/design-systems/:id', async (req, res, next) => {
     if (!requireLocalOrigin(req, res)) return;

@@ -10,6 +10,7 @@ export const DESIGN_SYSTEMS_USAGE = `Usage:
   od design-systems import-local <path>        Import a local project.
   od design-systems import-github <url>        Import a public GitHub repo.
   od design-systems import-shadcn <reference>  Import a shadcn registry item.
+  od design-systems import-rust-ui <reference> Import a Rust UI or Dioxus registry item.
   od design-systems rebuild-token-contract <id>  Start a token contract rebuild review.
 
 Workspace options:

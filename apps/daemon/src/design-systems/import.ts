@@ -48,6 +48,14 @@ export type DesignSystemProjectSource =
       item?: string;
       homepage?: string;
       importedAt?: string;
+    }
+  | {
+      type: 'rust-ui';
+      reference: string;
+      registryUrl?: string;
+      item?: string;
+      homepage?: string;
+      importedAt?: string;
     };
 
 type ProjectScan = {
@@ -112,10 +120,15 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const STYLE_EXTENSIONS = new Set(['.css', '.scss', '.sass', '.less']);
-const COMPONENT_EXTENSIONS = new Set(['.tsx', '.jsx', '.vue', '.svelte']);
+const COMPONENT_EXTENSIONS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.rs', '.slint']);
 const ASSET_EXTENSIONS = new Set(['.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico']);
 const FONT_EXTENSIONS = new Set(['.woff', '.woff2', '.ttf', '.otf']);
-const COMPONENT_NAMES = ['Button', 'Input', 'Card', 'Nav', 'Navbar', 'Sidebar'];
+const COMPONENT_NAMES = ['Button', 'Input', 'Card', 'Navbar', 'Nav', 'Sidebar', 'Dialog', 'Badge'];
+const RUST_UI_TECH = new Set([
+  'dioxus', 'dioxus-primitives', 'dioxus-components', 'rust-ui', 'leptos', 'slint', 'iced',
+  'gpui', 'egui', 'eframe', 'freya', 'makepad-widgets', 'ratatui', 'tailwindcss',
+]);
+const CARGO_DEPENDENCY_TABLE = /^(?:(?:workspace|target\..+)\.)?(?:dev-|build-)?dependencies(?:\.(["']?)([\w-]+)\1)?$/;
 export async function importLocalDesignSystemProject(
   sourceRootInput: string,
   userDesignSystemsRoot: string,
@@ -127,7 +140,7 @@ export async function importLocalDesignSystemProject(
     throw new LocalDesignSystemImportError('BAD_REQUEST', 'local project path must be a directory');
   }
 
-  const scan = await scanProject(sourceRoot);
+  const scan = await scanProject(sourceRoot, options.source?.type === 'rust-ui');
   const displayName = cleanDisplayName(options.name ?? scan.packageName ?? options.fallbackName ?? path.basename(sourceRoot));
   const id = await reserveNextAvailableSlug(userDesignSystemsRoot, slugify(displayName), options.reservedIds);
   const outDir = path.join(userDesignSystemsRoot, id);
@@ -202,9 +215,10 @@ export class LocalDesignSystemImportError extends Error {
   }
 }
 
-async function scanProject(sourceRoot: string): Promise<ProjectScan> {
-  const [packageJson, readmeExcerpt, files] = await Promise.all([
+async function scanProject(sourceRoot: string, isRustUiRegistry: boolean): Promise<ProjectScan> {
+  const [packageJson, cargo, readmeExcerpt, files] = await Promise.all([
     readPackageJson(sourceRoot),
+    readCargoProjectMetadata(sourceRoot),
     readReadme(sourceRoot),
     walkProject(sourceRoot),
   ]);
@@ -213,20 +227,85 @@ async function scanProject(sourceRoot: string): Promise<ProjectScan> {
     .slice(0, 80);
   const cssVariables = (await Promise.all(styleFiles.map((file) => readCssVariables(file.absPath, file.relPath))))
     .flat()
+    // Remote token values are re-emitted into preview CSS (including an inline
+    // style element). Keep them inert instead of carrying HTML or URL loads over.
+    .filter((token) => !isRustUiRegistry || !/[<>\\@]|\/\*|\b(?:url|src|image|(?:-webkit-)?image-set)\s*\(/i.test(token.value))
     .slice(0, 80);
   return {
     sourceRoot,
-    packageName: packageJson.name,
-    packageDescription: packageJson.description,
-    packageTech: packageJson.tech,
+    packageName: packageJson.name?.trim() || cargo.name,
+    packageDescription: packageJson.description?.trim() || cargo.description,
+    packageTech: [...new Set([...packageJson.tech, ...cargo.tech])],
     readmeExcerpt,
     cssVariables,
     tailwindSignals: await readTailwindSignals(sourceRoot),
     assets: await findAssets(sourceRoot, files),
     fonts: findFonts(sourceRoot, files),
-    components: findComponentSignals(files),
+    components: findComponentSignals(files, isRustUiRegistry),
     files,
   };
+}
+
+async function readCargoProjectMetadata(
+  sourceRoot: string,
+): Promise<{ name?: string; description?: string; tech: string[] }> {
+  const cargoPath = path.join(sourceRoot, 'Cargo.toml');
+  const tech = new Set<string>();
+  let name: string | undefined;
+  let description: string | undefined;
+  try {
+    if ((await stat(cargoPath)).size <= 512 * 1024) {
+      // This is source evidence, not a Cargo resolver. Read literal metadata
+      // and dependency names from the root manifest without running Cargo.
+      let section = '';
+      let dependencyTable: RegExpExecArray | null = null;
+      for (const line of (await readFile(cargoPath, 'utf8')).split(/\r?\n/)) {
+        const table = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/.exec(line)?.[1]?.trim();
+        if (table) {
+          section = table;
+          dependencyTable = CARGO_DEPENDENCY_TABLE.exec(table);
+          const dependency = dependencyTable?.[2];
+          if (dependency && RUST_UI_TECH.has(dependency)) tech.add(dependency);
+          continue;
+        }
+        // An array-of-tables is not part of the preceding table.
+        if (/^\s*\[\[/.test(line)) {
+          section = '';
+          dependencyTable = null;
+        }
+        const entry = /^\s*(?:([\w-]+)|"([\w-]+)"|'([\w-]+)')\s*=\s*(.*)$/.exec(line);
+        if (!entry) continue;
+        const key = (entry[1] ?? entry[2] ?? entry[3])!;
+        const value = entry[4] ?? '';
+        if (section === 'package') {
+          if (key === 'name') name = cargoMetadataString(value);
+          if (key === 'description') description = cargoMetadataString(value);
+        } else if (dependencyTable && dependencyTable[2] === undefined) {
+          const alias = /^\{\s*(?:[^#]*?,\s*)?package\s*=\s*["']([\w-]+)["']/.exec(value)?.[1];
+          const dependency = alias ?? key;
+          if (RUST_UI_TECH.has(dependency)) tech.add(dependency);
+        } else if (dependencyTable && key === 'package') {
+          const dependency = cargoMetadataString(value);
+          if (dependency && RUST_UI_TECH.has(dependency)) tech.add(dependency);
+        }
+      }
+    }
+  } catch {
+    // An absent or unreadable Cargo.toml does not prevent other sources scanning.
+  }
+  return { ...(name ? { name } : {}), ...(description ? { description } : {}), tech: [...tech] };
+}
+
+function cargoMetadataString(value: string): string | undefined {
+  const literal = /^'([^']*)'\s*(?:#.*)?$/.exec(value);
+  if (literal) return literal[1]?.trim() || undefined;
+  const basic = /^("(?:[^"\\]|\\.)*")\s*(?:#.*)?$/.exec(value)?.[1];
+  if (!basic) return undefined;
+  try {
+    return (JSON.parse(basic) as string).trim() || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function readPackageJson(
@@ -348,14 +427,27 @@ async function findAssets(
     }));
 }
 
-function findComponentSignals(files: ProjectFile[]): ComponentSignal[] {
+function findComponentSignals(files: ProjectFile[], isRustUiRegistry: boolean): ComponentSignal[] {
   const found = new Map<string, ComponentSignal>();
   for (const file of files) {
-    if (!COMPONENT_EXTENSIONS.has(path.extname(file.relPath).toLowerCase())) continue;
-    const basename = path.basename(file.relPath).replace(/\.[^.]+$/, '');
-    const component = COMPONENT_NAMES.find((name) => basename.toLowerCase().includes(name.toLowerCase()));
+    const ext = path.extname(file.relPath).toLowerCase();
+    if (!COMPONENT_EXTENSIONS.has(ext)) continue;
+    const relPath = normalizeRel(file.relPath);
+    const basename = path.basename(file.relPath, path.extname(file.relPath)).toLowerCase();
+    const stem = ext === '.rs' && basename === 'mod'
+      ? path.basename(path.dirname(file.relPath)).toLowerCase()
+      : basename;
+    const parts = stem.split(/[._-]+/);
+    const declaredComponent = isRustUiRegistry && relPath.startsWith('rust-ui-files/components/')
+      ? parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join('')
+      : undefined;
+    const component = COMPONENT_NAMES.find((name) => stem === name.toLowerCase())
+      ?? COMPONENT_NAMES.find((name) => ext === '.rs' || ext === '.slint'
+        ? parts.includes(name.toLowerCase())
+        : stem.includes(name.toLowerCase()))
+      ?? declaredComponent;
     if (component && !found.has(component)) {
-      found.set(component, { name: component, relPath: normalizeRel(file.relPath), absPath: file.absPath, size: file.size });
+      found.set(component, { name: component, relPath, absPath: file.absPath, size: file.size });
     }
   }
   return Array.from(found.values()).slice(0, 10);
@@ -538,7 +630,7 @@ function renderDesignMd(id: string, name: string, scan: ProjectScan): string {
     '',
     '## Component Signals',
     '',
-    components.length > 0 ? components.join('\n') : '- No common Button/Input/Card/Nav/Sidebar component files were detected.',
+    components.length > 0 ? components.join('\n') : '- No common component files were detected.',
     '',
     '## Assets',
     '',
@@ -680,7 +772,8 @@ async function writeSourceEvidenceFiles(
 
   for (const component of scan.components.slice(0, 10)) {
     const ext = path.extname(component.relPath);
-    const targetName = `${slugify(path.basename(component.relPath, ext))}${ext}`;
+    const basename = path.basename(component.relPath, ext);
+    const targetName = `${slugify(ext.toLowerCase() === '.rs' && basename.toLowerCase() === 'mod' ? component.name : basename)}${ext}`;
     const targetRel = `source/snippets/${targetName}`;
     await copyFile(component.absPath, path.join(outDir, targetRel));
     snippetEntries.push({
@@ -894,7 +987,7 @@ function classifyScannedFile(relPath: string): string {
   if (ASSET_EXTENSIONS.has(ext)) return 'asset';
   if (FONT_EXTENSIONS.has(ext)) return 'font';
   if (path.basename(relPath).toLowerCase().includes('readme')) return 'readme';
-  if (path.basename(relPath) === 'package.json') return 'package';
+  if (['package.json', 'Cargo.toml'].includes(path.basename(relPath))) return 'package';
   return 'other';
 }
 

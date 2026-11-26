@@ -10665,7 +10665,8 @@ async function runDesignSystems(args) {
   if (args[0] === 'download') return runDesignSystemDownload(args.slice(1));
   if (args[0] === 'import-local') return runDesignSystemImportLocal(args.slice(1));
   if (args[0] === 'import-github') return runDesignSystemImportGithub(args.slice(1));
-  if (args[0] === 'import-shadcn') return runDesignSystemImportShadcn(args.slice(1));
+  if (args[0] === 'import-shadcn') return runDesignSystemImportRegistry(args.slice(1), 'shadcn');
+  if (args[0] === 'import-rust-ui') return runDesignSystemImportRegistry(args.slice(1), 'rust-ui');
   if (args[0] === 'rebuild-token-contract') return runDesignSystemTokenContractRebuild(args.slice(1));
   if (!args[0] || isDesignSystemsHelpArg(args[0])) {
     console.log(DESIGN_SYSTEMS_USAGE);
@@ -10881,23 +10882,19 @@ Starts a review-gated TOKEN_SCHEMA token contract rebuild for an editable import
   console.log(`Token contract rebuild not queued for ${id}: ${decision?.reason ?? 'no rebuild needed'}`);
 }
 
-// od design-systems import-shadcn <reference> [--name <name>]
-//   [--import-mode <mode>] [--craft <slug,slug>] [--json] [--daemon-url <url>]
-//
-// Imports a shadcn registry item as an editable user design system via
-// POST /api/design-systems/import/shadcn — the CLI mirror of the Settings →
-// Design systems "shadcn" import source. <reference> is the shadcn CLI
-// shorthand "<owner>/<repo>/<item>" (e.g. shadcn/ui/theme-zinc) or a direct
-// https URL to a registry-item JSON document.
-async function runDesignSystemImportShadcn(args) {
+// Import an editable design system through the source's registry endpoint.
+async function runDesignSystemImportRegistry(args, source: 'shadcn' | 'rust-ui') {
+  const command = `od design-systems import-${source}`;
+  const referenceHelp = source === 'rust-ui'
+    ? 'rust-ui:<item>, "<owner>/<repo>/<item>[#<ref>]",\n                         or an https registry JSON URL (append #<item> for an index).'
+    : '"<owner>/<repo>/<item>" (e.g. shadcn/ui/theme-zinc)\n                         or an https URL to a registry-item JSON document.';
   if (args.length === 0 || args[0] === 'help' || args.includes('--help') || args.includes('-h')) {
     console.log(`Usage:
-  od design-systems import-shadcn <reference> [--name <name>] [--import-mode <mode>] [--craft <slugs>] [--json] [--daemon-url <url>]
+  ${command} <reference> [--name <name>] [--import-mode <mode>] [--craft <slugs>] [--json] [--daemon-url <url>]
 
-Imports a shadcn registry item as an OpenDesign design system.
+Imports a ${source} registry item as an OpenDesign design system.
 
-  <reference>            "<owner>/<repo>/<item>" (e.g. shadcn/ui/theme-zinc)
-                         or an https URL to a registry-item JSON document.
+  <reference>            ${referenceHelp}
   --name <name>          Display name override for the imported system.
   --import-mode <mode>   normalized | hybrid | verbatim (default hybrid).
   --craft <slugs>        Comma-separated craft sections to apply (e.g. color,type).`);
@@ -10907,11 +10904,11 @@ Imports a shadcn registry item as an OpenDesign design system.
   const flags = parseFlags(args, { string: stringFlags, boolean: LIBRARY_BOOLEAN_FLAGS });
   const reference = positionalArgs(args, stringFlags)[0];
   if (!reference) {
-    console.error('Usage: od design-systems import-shadcn <reference>');
+    console.error(`Usage: ${command} <reference>`);
     process.exit(2);
   }
   const body = designSystemImportRequestBody(flags, { reference });
-  return postDesignSystemImport(flags, '/api/design-systems/import/shadcn', body);
+  return postDesignSystemImport(flags, `/api/design-systems/import/${source}`, body);
 }
 
 // od design-systems rename <id> --title <new-title> [--json]
