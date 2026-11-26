@@ -41,12 +41,12 @@ OpenDesign is a local-first AI design workspace (`apps/web` Next.js 16 + `apps/d
 
 ---
 
-### Phase 2 — Cargo Repo Migration & Rust Design System Import *(High-level outline)*
+### Phase 2 — Cargo Repo Migration & Rust Design System Import *(Detailed plans ready)*
 **Goal:** Point OpenDesign at any existing Rust UI git repository to extract a `DESIGN.md` design system or run the full `od-code-migration` patch-and-verify devloop.
 
-1. **Cargo-aware `code-import` atom** (`apps/daemon/src/plugins/atoms/code-import.ts`):
+1. **Cargo-aware `code-import` atom** (`apps/daemon/src/plugins/atoms/code-import.ts` + `cargo-manifest.ts`):
    - Add `'target'` to `SKIPLIST` (prevents walking multi-GB Cargo build trees).
-   - Add `.rs`, `.toml`, `.slint` to `LANG_EXT`; extract `use ...;` / `mod ...;` dependency edges.
+   - Add `.rs`, `.toml`, `.slint`, `.wgsl` to `LANG_EXT`; extract `use ...;` / `mod ...;` and Slint `import` dependency edges.
    - Parse `Cargo.toml` (including `[workspace]` members and `[workspace.dependencies]`) to detect `framework` (`dioxus`, `leptos`, `slint`, `iced`, `gpui`, `egui`, `freya`, `makepad`, `ratatui`), `packageManager: 'cargo'`, `styleSystem` (`tailwind`, `css`, `native-theme`), and routes (`#[derive(Routable)]`, Leptos `<Routes>`).
 2. **Rust-aware `design-extract` & `rewrite-plan` atoms**:
    - Extend `apps/daemon/src/plugins/atoms/design-extract.ts` allowlist to scan `.rs` and `.slint`.
@@ -62,7 +62,7 @@ OpenDesign is a local-first AI design workspace (`apps/web` Next.js 16 + `apps/d
 
 ---
 
-### Phase 3 — Live Dioxus Studio (`dx serve` Proxy, Warm Sandbox & Native Bridges) *(High-level outline)*
+### Phase 3 — Live Dioxus Studio (`dx serve` Proxy, Warm Sandbox & Native Bridges) *(Detailed plans ready)*
 **Goal:** Turn OpenDesign into an interactive live-reloading Rust UI workbench, closing the feedback loop between agent edits and visual inspection.
 
 1. **Daemon-managed Dev Preview Proxy (`/api/projects/:id/dev-preview/*`)**:
@@ -103,3 +103,27 @@ Ready for multi-agent execution under `plans/phase-1/`:
 - [`phase-1/03-rustui-export-plugin/plan.md`](./phase-1/03-rustui-export-plugin/plan.md) — **Agent 1C**: `od-rustui-export` multi-framework Rust UI export plugin
 - [`phase-1/04-dioxus-and-rustui-skills/plan.md`](./phase-1/04-dioxus-and-rustui-skills/plan.md) — **Agent 1D**: `skills/dioxus-design/` and `skills/rust-ui/` functional skills
 - [`phase-1/05-integration-and-verification/plan.md`](./phase-1/05-integration-and-verification/plan.md) — **Agent 2 (Wave 2)**: Roster test, marketplace registry, and full E2E verification
+
+---
+
+## 5. Phase 2 Plan Index
+
+Ready for multi-agent execution under `plans/phase-2/`:
+
+- [`phase-2/ORCHESTRATION.md`](./phase-2/ORCHESTRATION.md) — Wave schedule, zero-overlap file ownership matrix, handoff contract, and completion gate
+- [`phase-2/01-cargo-migration-atoms/plan.md`](./phase-2/01-cargo-migration-atoms/plan.md) — **Agent 2A**: `cargo-manifest.ts` + Cargo-aware `code-import`, `design-extract`, `rewrite-plan`, `build-test`
+- [`phase-2/02-rust-colors-and-token-evidence/plan.md`](./phase-2/02-rust-colors-and-token-evidence/plan.md) — **Agent 2B**: `rust-colors.ts` (GPUI/Iced/egui/Slint), `token-evidence.ts`, Form E swatch extraction
+- [`phase-2/03-rustui-design-system-import/plan.md`](./phase-2/03-rustui-design-system-import/plan.md) — **Agent 2C**: `rustui-import.ts` + `import.ts` Cargo/.rs/.slint scan + HTTP & CLI parity
+- [`phase-2/04-integration-and-verification/plan.md`](./phase-2/04-integration-and-verification/plan.md) — **Agent 2D (Wave 2)**: Wire `extractRustColors` into local import & run full Phase 2 verification gate
+
+---
+
+## 6. Phase 3 Plan Index
+
+Ready for multi-agent execution under `plans/phase-3/`:
+
+- [`phase-3/ORCHESTRATION.md`](./phase-3/ORCHESTRATION.md) — Wave schedule, zero-overlap file ownership matrix, security/data-dir invariants, and completion gate
+- [`phase-3/01-dev-preview-proxy/plan.md`](./phase-3/01-dev-preview-proxy/plan.md) — **Agent 3A**: Controlled `dx`/`trunk`/`leptos` dev-server supervisor, HTTP+WS reverse proxy, bridge injection & origin policy
+- [`phase-3/02-dioxus-component-sandbox/plan.md`](./phase-3/02-dioxus-component-sandbox/plan.md) — **Agent 3B**: Warm Dioxus sandbox (`<RUNTIME_DATA_DIR>/cache/dioxus-sandbox`) + `dioxus-component` artifact kind & web renderer
+- [`phase-3/03-non-wasm-preview-bridges/plan.md`](./phase-3/03-non-wasm-preview-bridges/plan.md) — **Agent 3C**: Ratatui validated PTY preset + GPUI/Freya/Desktop opt-in `.od/previews/` snapshot bridge
+- [`phase-3/04-integration-and-verification/plan.md`](./phase-3/04-integration-and-verification/plan.md) — **Agent 3D (Wave 2)**: `server.ts` route/WS/shutdown wiring, `cli.ts` parity, contracts export, and full Phase 3 verification gate
