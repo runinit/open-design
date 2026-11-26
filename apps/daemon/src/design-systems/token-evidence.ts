@@ -1,5 +1,7 @@
 import path from 'node:path';
 
+import { extractRustColors } from './rust-colors.js';
+
 export type DesignTokenKind = 'color' | 'typography' | 'spacing' | 'radius' | 'shadow';
 
 export interface DesignTokenEntry {
@@ -40,6 +42,8 @@ const RADIUS_RE = /border-radius\s*:\s*([^;\n]+)/g;
 const SHADOW_RE = /box-shadow\s*:\s*([^;\n]+)/g;
 const TAILWIND_HEX_RE = /['"]#[0-9a-fA-F]{3,8}['"]/g;
 
+type ColorSpan = { start: number; end: number };
+
 export function createDesignTokenEvidenceCollector() {
   const colors: Map<string, DesignTokenEntry> = new Map();
   const typography: Map<string, DesignTokenEntry> = new Map();
@@ -52,7 +56,15 @@ export function createDesignTokenEvidenceCollector() {
     scannedFiles,
     scanText({ text, file, language }: { text: string; file: string; language?: string }): void {
       scannedFiles.push(file);
-      extractColors(text, file, colors);
+      const rustSpans: ColorSpan[] = [];
+      if (language === 'rs' || language === 'slint') {
+        const tokens = extractRustColors(text, (start, end) => rustSpans.push({ start, end }));
+        for (const { name, hex, line } of tokens) {
+          const key = name ? 'rc:' + name.toLowerCase() : 'c:' + hex.toLowerCase();
+          pushSource(colors, key, 'color', hex, file + ':' + line, name);
+        }
+      }
+      extractColors(text, file, colors, rustSpans);
       extractCSSCustomProperties(text, file, { colors, typography, spacing, radius, shadow });
       extractTypography(text, file, typography);
       extractSpacing(text, file, spacing);
@@ -97,11 +109,23 @@ export function lineNumberAt(text: string, index: number): number {
   return line;
 }
 
-function extractColors(text: string, file: string, out: Map<string, DesignTokenEntry>): void {
+function extractColors(
+  text: string,
+  file: string,
+  out: Map<string, DesignTokenEntry>,
+  rustSpans: ColorSpan[],
+): void {
   for (const re of [HEX_COLOR_RE, RGBA_COLOR_RE, HSLA_COLOR_RE]) {
     re.lastIndex = 0;
     let match: RegExpExecArray | null;
+    let spanIndex = 0;
     while ((match = re.exec(text)) !== null) {
+      // Constructors and the generic scan both find e.g. from_hex("#112233")
+      // and Slint RGB literals. Keep standalone string hex and CSS evidence,
+      // but do not count the same source occurrence under two different keys.
+      while (rustSpans[spanIndex] && rustSpans[spanIndex]!.end <= match.index) spanIndex += 1;
+      const span = rustSpans[spanIndex];
+      if (span && span.start <= match.index) continue;
       const value = match[0];
       const line = lineNumberAt(text, match.index);
       pushSource(out, `c:${value.toLowerCase()}`, 'color', value, `${file}:${line}`);
