@@ -30,11 +30,29 @@ describe('project powered preview origins', () => {
     }, port)).toBe('allow');
   });
 
+  it.each(['/app', '/app/', '/app/wasm/app_bg.wasm', '/app/_dioxus'])(
+    'permits same-project dev-preview GET %s, including upgrade targets',
+    (suffix) => {
+      expect(projectPoweredPreviewOriginDecision({
+        ...request,
+        path: '/api/projects/project-a/dev-preview' + suffix,
+        headers: { host, origin, 'sec-fetch-site': 'same-origin' },
+      }, port)).toBe('allow');
+    },
+  );
+
   it.each([
     { method: 'POST', path },
     { method: 'OPTIONS', path },
     { method: 'GET', path: '/api/projects/project-b/powered/index.html' },
     { method: 'GET', path: '/api/projects/project-a/raw/index.html' },
+    { method: 'GET', path: '/api/projects/project-b/dev-preview/app/' },
+    { method: 'GET', path: '/api/projects/project-a/dev-preview/application/' },
+    { method: 'GET', path: '/api/projects/project-a/dev-preview/status' },
+    { method: 'POST', path: '/api/projects/project-a/dev-preview/start' },
+    { method: 'POST', path: '/api/projects/project-a/dev-preview/stop' },
+    { method: 'HEAD', path: '/api/projects/project-a/dev-preview/app/' },
+    { method: 'POST', path: '/api/projects/project-a/dev-preview/app/' },
     { method: 'GET', path: '/api/projects' },
     { method: 'GET', path: '/api/health' },
     { method: 'GET', path: '/api/live-artifacts/artifact/preview' },
