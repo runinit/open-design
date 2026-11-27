@@ -4,7 +4,7 @@ import type { ArtifactManifest, ArtifactRendererId } from './types';
 import type { ProjectFile } from '../types';
 
 export interface ArtifactRendererContext {
-  file: Omit<ProjectFile, 'artifactManifest'> & { artifactManifest?: ArtifactManifest };
+  file: ProjectFile;
   isDeckHint: boolean;
 }
 

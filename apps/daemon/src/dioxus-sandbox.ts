@@ -30,15 +30,21 @@ export interface DioxusSandboxBuildOptions extends DioxusSandboxOptions {
   projectId?: string;
   release?: boolean;
   timeoutMs?: number;
+  /** Aborts a queued wait before it starts and the in-flight `dx` child. */
+  signal?: AbortSignal;
   hasBinaryFn?: (bin: 'dx' | 'cargo') => boolean | Promise<boolean>;
   spawnFn?: (bin: string, args: string[], options: SpawnOptions) => ChildProcess;
 }
 
+// Mirrors DioxusSandboxBuildErrorCode in
+// packages/contracts/src/api/dioxus-sandbox.ts (R4 re-exports that module
+// from the contracts index and switches these locals to imports).
 export type DioxusSandboxBuildError =
-  | 'TOOLCHAIN_MISSING' | 'BUILD_FAILED' | 'BUILD_TIMEOUT' | 'BUILD_CANCELLED' | 'OUTPUT_MISSING';
+  | 'TOOLCHAIN_MISSING' | 'BUILD_FAILED' | 'BUILD_TIMEOUT' | 'BUILD_CANCELLED' | 'OUTPUT_MISSING'
+  | 'UNSAFE_SOURCE';
 
 export type DioxusSandboxBuildResult = { durationMs: number; diagnostics: string[]; logs: string } & (
-  | { ok: true; outputDir: string }
+  | { ok: true; outputDir: string; bundleId: string | null }
   | { ok: false; code: DioxusSandboxBuildError; message: string }
 );
 
@@ -143,6 +149,106 @@ export function ensureDioxusSandbox(runtimeDataDir: string, options: DioxusSandb
   return enqueue(dir, () => ensureWorkspace(dir, options));
 }
 
+export type ValidateDioxusArtifactSourceResult = { ok: true } | { ok: false; message: string };
+
+/** Strip comments/strings so the safety scan only sees real code tokens. */
+function stripRustNoise(source: string): string {
+  let out = '';
+  let i = 0;
+  const length = source.length;
+  const pushSpaces = (count: number) => { out += ' '.repeat(count); };
+  while (i < length) {
+    const char = source[i]!;
+    const next = i + 1 < length ? source[i + 1]! : '';
+    if (char === '/' && next === '/') {
+      let end = source.indexOf('\n', i);
+      if (end === -1) end = length;
+      pushSpaces(end - i);
+      i = end;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < length && depth > 0) {
+        if (source[j] === '/' && source[j + 1] === '*') { depth += 1; j += 2; }
+        else if (source[j] === '*' && source[j + 1] === '/') { depth -= 1; j += 2; }
+        else j += 1;
+      }
+      pushSpaces(j - i);
+      i = j;
+      continue;
+    }
+    if (char === 'r' && (next === '"' || (next === '#' && /^r#+"/.test(source.slice(i, i + 8)))) && !/[A-Za-z0-9_]/.test(source[i - 1] ?? '')) {
+      const hashes = /^r(#+)?"/.exec(source.slice(i))?.[1] ?? '';
+      const terminator = `"${hashes}`;
+      const close = source.indexOf(terminator, i + 1 + hashes.length + 1);
+      const end = close === -1 ? length : close + terminator.length;
+      pushSpaces(end - i);
+      i = end;
+      continue;
+    }
+    if (char === '"') {
+      let j = i + 1;
+      while (j < length) {
+        if (source[j] === '\\') j += 2;
+        else if (source[j] === '"') { j += 1; break; }
+        else j += 1;
+      }
+      pushSpaces(j - i);
+      i = j;
+      continue;
+    }
+    if (char === '\'') {
+      // Only a real char literal is blanked; a lifetime (`'a`) is left in
+      // place so the rest of its line stays visible to the safety scan.
+      const literal = /^'(?:\\(?:[nrt0'"\\]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\})|[^'\\\n])'/.exec(source.slice(i, i + 14));
+      if (literal) {
+        pushSpaces(literal[0].length);
+        i += literal[0].length;
+      } else {
+        out += char;
+        i += 1;
+      }
+      continue;
+    }
+    out += char;
+    i += 1;
+  }
+  return out;
+}
+
+const UNSAFE_MACRO_PATTERN = /(?:^|[^A-Za-z0-9_:])(?:::\s*)?(?:(?:std|core)\s*::\s*)?(include_str|include_bytes|include|option_env|env)\s*!/;
+const UNSAFE_PATH_ATTR_PATTERN = /#\s*!?\s*\[\s*(?:cfg_attr\s*\([^\]]*?path\s*=|path\b)/s;
+
+/**
+ * Pre-stage safety gate (P1-4): reject compile-time host reads and file
+ * inclusion before anything is written or `dx` runs. Comments and string
+ * literals are stripped first so an innocent `// see include_str! docs`
+ * remark cannot fail the build — only real code tokens are scanned.
+ * Returns a static message; never echoes host paths back to the caller.
+ */
+export function validateDioxusArtifactSource(sourceRs: string): ValidateDioxusArtifactSourceResult {
+  if (typeof sourceRs !== 'string' || !sourceRs.trim()) {
+    return { ok: false, message: 'Dioxus artifact source must be a non-empty string' };
+  }
+  const code = stripRustNoise(sourceRs);
+  const macro = UNSAFE_MACRO_PATTERN.exec(code)?.[1];
+  if (macro) {
+    return {
+      ok: false,
+      message: `Dioxus sandbox artifacts must not use compile-time host macro '${macro}!'; inline the value instead`,
+    };
+  }
+  if (UNSAFE_PATH_ATTR_PATTERN.test(code)) {
+    return {
+      ok: false,
+      message: 'Dioxus sandbox artifacts must not use #[path] file-inclusion attributes',
+    };
+  }
+  return { ok: true };
+}
+
 function normalizeSource(sourceRs: string): string {
   let source = sourceRs.trim();
   const prelude = 'use dioxus::prelude::*;';
@@ -184,9 +290,134 @@ async function stageArtifact(dir: string, input: DioxusArtifactInput): Promise<v
 export function stageDioxusArtifact(runtimeDataDir: string, input: DioxusArtifactInput): Promise<void> {
   const dir = resolveDioxusSandboxDir(runtimeDataDir);
   return enqueue(dir, async () => {
+    const verdict = validateDioxusArtifactSource(input.sourceRs);
+    if (!verdict.ok) throw Object.assign(new Error(verdict.message), { code: 'UNSAFE_SOURCE' });
     await ensureWorkspace(dir, {});
     await stageArtifact(dir, input);
   });
+}
+
+/**
+ * Daemon data directory contract: sandbox PID/PGID records live under
+ * `<RUNTIME_DATA_DIR>/run/dioxus-sandbox` (removed on clean build exit).
+ * Wave 2 calls `reapLeftoverDioxusSandboxProcesses(RUNTIME_DATA_DIR)` at
+ * startup to clean up orphaned `dx`/`cargo` groups after a daemon crash.
+ */
+export function resolveDioxusSandboxRunDir(runtimeDataDir: string): string {
+  resolveDioxusSandboxDir(runtimeDataDir);
+  return path.join(runtimeDataDir, 'run', 'dioxus-sandbox');
+}
+
+interface DioxusSandboxBuildRecord {
+  pid: number;
+  /** Process-group leader when the child was spawned detached (POSIX). */
+  pgid: number | null;
+  startedAt: number;
+}
+
+async function writeBuildRecord(runDir: string, child: ChildProcess): Promise<string | null> {
+  if (!child.pid) return null;
+  const grouped = process.platform !== 'win32';
+  const record: DioxusSandboxBuildRecord = {
+    pid: child.pid,
+    pgid: grouped ? child.pid : null,
+    startedAt: Date.now(),
+  };
+  const file = path.join(runDir, `${child.pid}.json`);
+  try {
+    await fs.mkdir(runDir, { recursive: true });
+    await fs.writeFile(file, JSON.stringify(record), { flag: 'wx' });
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface ReapLeftoverDioxusSandboxResult {
+  reaped: number;
+  removed: number;
+}
+
+/**
+ * Kill orphaned sandbox compiler groups left behind by a crashed daemon and
+ * remove their record files. Records belonging to the current daemon (mtime
+ * at or after `daemonStartedAtMs`) are left alone so a late startup sweep
+ * never kills a live build. Never throws: startup reconciliation must not
+ * fail the daemon boot.
+ */
+export async function reapLeftoverDioxusSandboxProcesses(
+  runtimeDataDir: string,
+  options: { daemonStartedAtMs?: number } = {},
+): Promise<ReapLeftoverDioxusSandboxResult> {
+  const result: ReapLeftoverDioxusSandboxResult = { reaped: 0, removed: 0 };
+  let runDir: string;
+  try {
+    runDir = resolveDioxusSandboxRunDir(runtimeDataDir);
+  } catch {
+    return result;
+  }
+  let entries: string[];
+  try {
+    entries = await fs.readdir(runDir);
+  } catch {
+    return result;
+  }
+  const daemonStartedAtMs = options.daemonStartedAtMs;
+  for (const entry of entries) {
+    if (!/^\d+\.json$/.test(entry)) continue;
+    const file = path.join(runDir, entry);
+    try {
+      const stat = await fs.stat(file);
+      if (!stat.isFile()) continue;
+      // A record this daemon wrote itself (or a concurrent owner wrote) is
+      // still live-managed; only sweep records that predate the daemon.
+      if (daemonStartedAtMs !== undefined && stat.mtimeMs >= daemonStartedAtMs) continue;
+      const record = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<DioxusSandboxBuildRecord>;
+      if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) {
+        await fs.rm(file, { force: true });
+        result.removed += 1;
+        continue;
+      }
+      if (isProcessAlive(record.pid)) {
+        // Builds spawn detached (the pid leads its group); a record from an
+        // older layout may name a bare pid, so fall back to it when the
+        // group signal misses.
+        const pgid = typeof record.pgid === 'number' && record.pgid > 0 ? record.pgid : null;
+        let signaled = false;
+        if (pgid !== null && process.platform !== 'win32') {
+          try {
+            process.kill(-pgid, 'SIGKILL');
+            signaled = true;
+          } catch {
+            // Not a group leader (or already gone); try the pid itself.
+          }
+        }
+        if (!signaled) {
+          try {
+            process.kill(record.pid, 'SIGKILL');
+            signaled = true;
+          } catch {
+            // Already exited between the aliveness probe and the kill.
+          }
+        }
+        if (signaled) result.reaped += 1;
+      }
+      await fs.rm(file, { force: true });
+      result.removed += 1;
+    } catch {
+      // Raced with a live build's cleanup, or an unreadable record.
+    }
+  }
+  return result;
 }
 
 function toolchainPath(): string {
@@ -255,7 +486,7 @@ async function killBuild(child: ChildProcess, grouped: boolean): Promise<void> {
   child.kill('SIGKILL');
 }
 
-function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSignal): Promise<{
+function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSignal, runDir: string | null): Promise<{
   logs: string; error?: { code: DioxusSandboxBuildError; message: string };
 }> {
   const timeoutMs = options.timeoutMs ?? BUILD_TIMEOUT_MS;
@@ -267,6 +498,16 @@ function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSig
       cwd: dir, shell: false, detached: grouped, windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'], env: buildEnvironment(dir),
     });
+    // Best-effort PID/PGID record so a startup reaper can kill this group
+    // if the daemon crashes mid-build. Removed on clean exit in `finish`;
+    // if the write lands after `finish`, it removes itself immediately.
+    let recordPath: string | null = null;
+    if (runDir) {
+      void writeBuildRecord(runDir, child).then((file) => {
+        recordPath = file;
+        if (settled && file) void fs.rm(file, { force: true });
+      });
+    }
     const chunks: Buffer[] = [];
     let bytes = 0;
     let truncated = false;
@@ -301,6 +542,7 @@ function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSig
       settled = true;
       clearTimeout(timer);
       clearTimeout(settleTimer);
+      if (recordPath) void fs.rm(recordPath, { force: true });
       signal.removeEventListener('abort', cancel);
       child.stdout?.off('data', capture);
       child.stderr?.off('data', capture);
@@ -345,14 +587,24 @@ function projectBundleRoot(dir: string, projectId: string): string {
   return path.join(dir, 'previews', createHash('sha256').update(projectId).digest('hex'));
 }
 
-function isBundleName(name: string | undefined): name is string {
+export function isDioxusSandboxBundleName(name: string | undefined): name is string {
   return typeof name === 'string' && /^bundle-[\da-f-]{36}$/.test(name);
 }
 
-export async function getDioxusSandboxPreviewDir(runtimeDataDir: string, projectId: string): Promise<string | null> {
+export async function getDioxusSandboxPreviewDir(
+  runtimeDataDir: string,
+  projectId: string,
+  bundleId?: string,
+): Promise<string | null> {
   const root = projectBundleRoot(resolveDioxusSandboxDir(runtimeDataDir), projectId);
+  if (bundleId !== undefined) {
+    if (!isDioxusSandboxBundleName(bundleId)) return null;
+    const dir = path.join(root, bundleId);
+    const stat = await fs.lstat(dir).catch(() => null);
+    return stat?.isDirectory() ? dir : null;
+  }
   const latest = await readIfExists(path.join(root, 'latest'));
-  return isBundleName(latest) ? path.join(root, latest) : null;
+  return isDioxusSandboxBundleName(latest) ? path.join(root, latest) : null;
 }
 
 async function publishBundle(dir: string, projectId: string, outputDir: string): Promise<string> {
@@ -373,7 +625,19 @@ async function publishBundle(dir: string, projectId: string, outputDir: string):
     await fs.rm(snapshot, { recursive: true, force: true });
     throw err;
   }
-  if (isBundleName(previous)) await fs.rm(path.join(root, previous), { recursive: true, force: true }).catch(() => {});
+  // Bundle-swap grace (P3-3): keep the previous bundle so in-flight iframe
+  // sub-resource fetches against its URL keep resolving after a rebuild.
+  // Prune everything older than latest + previous.
+  const keep = new Set([name]);
+  if (isDioxusSandboxBundleName(previous)) {
+    keep.add(previous);
+    await atomicWrite(path.join(root, 'previous'), previous);
+  }
+  const entries = await fs.readdir(root).catch(() => [] as string[]);
+  for (const entry of entries) {
+    if (!isDioxusSandboxBundleName(entry) || keep.has(entry)) continue;
+    await fs.rm(path.join(root, entry), { recursive: true, force: true }).catch(() => {});
+  }
   return snapshot;
 }
 
@@ -409,6 +673,23 @@ export function buildDioxusSandbox(runtimeDataDir: string, options: DioxusSandbo
     return Promise.resolve({ ok: false, code: 'BUILD_CANCELLED', message, durationMs: 0, diagnostics: [message], logs: '' });
   }
   const controller = new AbortController();
+  // P3-4: an external signal (HTTP client disconnect) aborts both the queued
+  // wait below and the in-flight `dx` child via this controller.
+  const externalSignal = options.signal;
+  if (externalSignal?.aborted) {
+    const message = 'Dioxus sandbox build was cancelled';
+    return Promise.resolve({ ok: false, code: 'BUILD_CANCELLED', message, durationMs: 0, diagnostics: [message], logs: '' });
+  }
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  // Best-effort PID/PGID directory for the startup reaper; missing only when
+  // the data root cannot be resolved, which already threw above.
+  let runDir: string | null = null;
+  try {
+    runDir = resolveDioxusSandboxRunDir(runtimeDataDir);
+  } catch {
+    runDir = null;
+  }
   return enqueue(dir, async () => {
     const started = Date.now();
     let logs = '';
@@ -416,7 +697,13 @@ export function buildDioxusSandbox(runtimeDataDir: string, options: DioxusSandbo
       ok: false, code, message, durationMs: Date.now() - started, diagnostics: [message], logs,
     });
     try {
-      if (controller.signal.aborted) return failure('BUILD_CANCELLED', 'Dioxus sandbox is shutting down');
+      // An abort that landed while queued resolves cancelled without
+      // spawning the compiler or consuming the staging lock's build slot.
+      if (controller.signal.aborted) return failure('BUILD_CANCELLED', 'Dioxus sandbox build was cancelled');
+      if (options.artifact) {
+        const verdict = validateDioxusArtifactSource(options.artifact.sourceRs);
+        if (!verdict.ok) return failure('UNSAFE_SOURCE', verdict.message);
+      }
       const toolchains = await probeToolchains(options.hasBinaryFn ?? hasBinary);
       if (!toolchains.dx) return failure('TOOLCHAIN_MISSING', 'dx CLI not found on PATH; install dioxus-cli (`cargo install dioxus-cli`)');
       if (!toolchains.cargo) return failure('TOOLCHAIN_MISSING', 'cargo not found on PATH; install the Rust toolchain');
@@ -430,7 +717,7 @@ export function buildDioxusSandbox(runtimeDataDir: string, options: DioxusSandbo
       // A previous successful build must not pass output checks for this one.
       for (const output of outputs) await fs.rm(output, { force: true, recursive: true });
       if (controller.signal.aborted) return failure('BUILD_CANCELLED', 'Dioxus sandbox is shutting down');
-      const execution = await runDx(dir, options, controller.signal);
+      const execution = await runDx(dir, options, controller.signal, runDir);
       logs = execution.logs;
       if (execution.error) return failure(execution.error.code, execution.error.message);
       if (controller.signal.aborted) return failure('BUILD_CANCELLED', 'Dioxus sandbox is shutting down');
@@ -441,11 +728,14 @@ export function buildDioxusSandbox(runtimeDataDir: string, options: DioxusSandbo
         if (!pathContains(await fs.realpath(dir), realOutput)) throw new Error('Built bundle escaped the sandbox');
         await prepareBundle(dir, realOutput);
         const outputDir = options.projectId === undefined ? realOutput : await publishBundle(dir, options.projectId, realOutput);
-        return { ok: true, outputDir, durationMs: Date.now() - started, diagnostics: [], logs };
+        const bundleId = options.projectId === undefined ? null : path.basename(outputDir);
+        return { ok: true, outputDir, bundleId, durationMs: Date.now() - started, diagnostics: [], logs };
       }
       return failure('OUTPUT_MISSING', 'dx build succeeded but did not produce a web bundle');
     } catch (err) {
       return failure('BUILD_FAILED', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }, controller);
 }

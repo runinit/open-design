@@ -1,4 +1,4 @@
-import { type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -13,13 +13,16 @@ import {
   getDioxusSandboxPreviewDir,
   getDioxusSandboxStatus,
   normalizeDioxusArtifactSource,
+  reapLeftoverDioxusSandboxProcesses,
   resolveDioxusSandboxDir,
+  resolveDioxusSandboxRunDir,
   shutdownDioxusSandbox,
   stageDioxusArtifact,
+  validateDioxusArtifactSource,
   type DioxusSandboxBuildOptions,
 } from '../src/dioxus-sandbox.js';
 import { resolveProjectFilePath } from '../src/projects.js';
-import { registerDioxusSandboxRoutes } from '../src/routes/dioxus-sandbox.js';
+import { clearDioxusSandboxPreviewScopesForTests, registerDioxusSandboxRoutes } from '../src/routes/dioxus-sandbox.js';
 import type { AuthorizeProjectRequest } from '../src/collab/project-request-authority.js';
 
 let runtimeDataDir: string;
@@ -107,6 +110,133 @@ describe('Dioxus sandbox workspace', () => {
 
   it('wraps bare rsx as a component expression', () => {
     expect(normalizeDioxusArtifactSource(runtimeDataDir, 'rsx! { div {} };')).toContain('Element {\nrsx! { div {} }\n}');
+  });
+});
+
+describe('Dioxus sandbox source safety gate (P1-4)', () => {
+  it.each([
+    'include_str!("secret.txt")',
+    'include_bytes!("secret.bin")',
+    'include!("other.rs")',
+    'env!("HOME")',
+    'option_env!("SECRET")',
+    'std::include_str!("secret.txt")',
+    'core::include_bytes!("secret.bin")',
+    '::core::include!("other.rs")',
+    'std::env!("PATH")',
+    'core::option_env!("SECRET")',
+    'include_str ! ("spaced.rs")',
+    'option_env ! ("SPACED")',
+    '#[path = "../escape.rs"]',
+    '#![path = "escape.rs"]',
+    '# [ path = "spaced.rs" ]',
+    '#[cfg_attr(feature = "extra", path = "extra.rs")]',
+    '#[cfg_attr(\n  feature = "extra",\n  path = "extra.rs",\n)]',
+  ])('rejects compile-time host read %j', (snippet) => {
+    const source = `use dioxus::prelude::*;\nfn host() { let _ = ${snippet}; }\nrsx! { div {} }`;
+    const verdict = validateDioxusArtifactSource(source);
+    expect(verdict.ok).toBe(false);
+    if (!verdict.ok) expect(verdict.message).not.toMatch(/secret|escape|extra/i);
+  });
+
+  it('names the offending macro family without leaking host paths', () => {
+    const verdict = validateDioxusArtifactSource('let _ = std::env!("/home/daemon/.api-token");');
+    expect(verdict).toEqual({ ok: false, message: expect.stringContaining("'env!'") });
+    if (!verdict.ok) expect(verdict.message).not.toContain('/home/daemon');
+  });
+
+  it.each([
+    'rsx! { p { "include_str! is only prose here" } }',
+    '// include_str!("commented.rs")\nrsx! { div {} }',
+    '/* env!("BLOCKED") */\nrsx! { div {} }',
+    'fn f<\'a>(x: &\'a str) -> Element { rsx! { p { "lifetimes stay visible" } } }',
+    'let tick = \'x\';\nrsx! { div {} }',
+    'use std::path::PathBuf;\nrsx! { div {} }',
+    '#[component]\nfn Artifact() -> Element { rsx! { div {} } }',
+    'env_logger::init();\nrsx! { div {} }',
+    'let _ = format!("{}", 1);\nrsx! { div {} }',
+  ])('accepts innocent source %j', (snippet) => {
+    expect(validateDioxusArtifactSource(snippet)).toEqual({ ok: true });
+  });
+
+  it('rejects empty source without invoking the toolchain', async () => {
+    const spawnFn = vi.fn();
+    const result = await buildDioxusSandbox(runtimeDataDir, {
+      hasBinaryFn: () => true, spawnFn, artifact: { sourceRs: '   ' },
+    });
+    expect(result).toMatchObject({ ok: false, code: 'UNSAFE_SOURCE' });
+    expect(spawnFn).not.toHaveBeenCalled();
+  });
+
+  it('fails the build with UNSAFE_SOURCE before spawning dx', async () => {
+    const spawnFn = vi.fn();
+    const result = await buildDioxusSandbox(runtimeDataDir, {
+      hasBinaryFn: () => true,
+      spawnFn,
+      artifact: { sourceRs: 'let _ = include_str!("host.txt");\nrsx! { div {} }' },
+    });
+    expect(result).toMatchObject({ ok: false, code: 'UNSAFE_SOURCE' });
+    expect(spawnFn).not.toHaveBeenCalled();
+  });
+
+  it('refuses to stage unsafe source', async () => {
+    await expect(stageDioxusArtifact(runtimeDataDir, {
+      sourceRs: 'let _ = env!("HOME");\nrsx! { div {} }',
+    })).rejects.toMatchObject({ code: 'UNSAFE_SOURCE' });
+  });
+});
+
+describe('Dioxus sandbox process reaper (P2-3)', () => {
+  it('resolves the run record directory under the daemon data root', () => {
+    expect(resolveDioxusSandboxRunDir(runtimeDataDir)).toBe(
+      path.join(runtimeDataDir, 'run', 'dioxus-sandbox'));
+    expect(() => resolveDioxusSandboxRunDir('relative')).toThrow('runtimeDataDir');
+  });
+
+  it('returns zeros when no record directory exists', async () => {
+    await expect(reapLeftoverDioxusSandboxProcesses(runtimeDataDir))
+      .resolves.toEqual({ reaped: 0, removed: 0 });
+  });
+
+  it('removes stale records for dead processes and ignores garbage', async () => {
+    const runDir = resolveDioxusSandboxRunDir(runtimeDataDir);
+    await fs.mkdir(runDir, { recursive: true });
+    const deadPid = 4_000_000_001;
+    await fs.writeFile(path.join(runDir, `${deadPid}.json`), JSON.stringify({ pid: deadPid, pgid: null, startedAt: 1 }));
+    await fs.writeFile(path.join(runDir, '999.json'), 'not json');
+    await fs.writeFile(path.join(runDir, 'notes.txt'), 'ignored');
+    const result = await reapLeftoverDioxusSandboxProcesses(runtimeDataDir);
+    expect(result).toEqual({ reaped: 0, removed: 1 });
+    expect(await fs.readdir(runDir)).toEqual(expect.arrayContaining(['999.json', 'notes.txt']));
+  });
+
+  it('kills a live leftover group and spares current-daemon records', async () => {
+    const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    try {
+      const runDir = resolveDioxusSandboxRunDir(runtimeDataDir);
+      await fs.mkdir(runDir, { recursive: true });
+      const record = path.join(runDir, `${sleeper.pid}.json`);
+      await fs.writeFile(record, JSON.stringify({ pid: sleeper.pid, pgid: sleeper.pid, startedAt: 1 }));
+      const past = new Date(Date.now() - 60_000);
+      await fs.utimes(record, past, past);
+      // A record newer than this daemon's own start belongs to a live owner.
+      // Stamp it in the future: coarse filesystem timestamp granularity can
+      // otherwise report its mtime as older than the sweep threshold.
+      const daemonStartedAtMs = Date.now();
+      const current = path.join(runDir, '424242.json');
+      await fs.writeFile(current, JSON.stringify({ pid: 424242, pgid: null, startedAt: Date.now() }));
+      const future = new Date(Date.now() + 60_000);
+      await fs.utimes(current, future, future);
+      const result = await reapLeftoverDioxusSandboxProcesses(runtimeDataDir, { daemonStartedAtMs });
+      expect(result).toEqual({ reaped: 1, removed: 1 });
+      expect(await fs.access(record).then(() => false, () => true)).toBe(true);
+      expect(await fs.access(current).then(() => true, () => false)).toBe(true);
+      // The exit may already have been delivered while awaiting above; only
+      // wait when the child has not observably terminated yet.
+      if (sleeper.exitCode === null && sleeper.signalCode === null) await once(sleeper, 'exit');
+    } finally {
+      try { sleeper.kill('SIGKILL'); } catch { /* already reaped */ }
+    }
   });
 });
 
@@ -231,6 +361,108 @@ describe('Dioxus sandbox compiler', () => {
   });
 });
 
+describe('Dioxus sandbox bundle grace (P3-3)', () => {
+  async function buildLabel(label: string, projectId = 'grace'): Promise<{ outputDir: string; bundleId: string | null }> {
+    const cwd = resolveDioxusSandboxDir(runtimeDataDir);
+    const pending = signal<ReturnType<typeof fakeChild>>();
+    const spawnFn = vi.fn(() => {
+      const fake = fakeChild();
+      pending.resolve(fake);
+      return fake.process;
+    });
+    const build = buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn, projectId });
+    const fake = await pending.promise;
+    await writeBundle(cwd, label);
+    fake.child.emit('close', 0, null);
+    const result = await build;
+    if (!result.ok) throw new Error(`build failed: ${result.message}`);
+    return { outputDir: result.outputDir, bundleId: result.bundleId };
+  }
+
+  it('pins builds to immutable bundle ids with latest resolving to the newest', async () => {
+    const first = await buildLabel('first');
+    const second = await buildLabel('second');
+    expect(first.bundleId).toMatch(/^bundle-[\da-f-]{36}$/);
+    expect(second.bundleId).not.toBe(first.bundleId);
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'grace'))
+      .toBe(await getDioxusSandboxPreviewDir(runtimeDataDir, 'grace', second.bundleId!));
+    const firstBundle = await getDioxusSandboxPreviewDir(runtimeDataDir, 'grace', first.bundleId!);
+    expect(firstBundle).not.toBeNull();
+    expect(await fs.readFile(path.join(firstBundle as string, 'wasm', 'app_bg.wasm'), 'utf8')).toBe('first');
+  });
+
+  it('retains the previous bundle across a rebuild and prunes older ones', async () => {
+    const first = await buildLabel('one', 'prune');
+    await buildLabel('two', 'prune');
+    // The previous bundle survives one rebuild: no 404 race for in-flight loads.
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'prune', first.bundleId!)).not.toBeNull();
+    await buildLabel('three', 'prune');
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'prune', first.bundleId!)).toBeNull();
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'prune')).not.toBeNull();
+  });
+
+  it('resolves a non-bundle asset path to latest and rejects unknown bundles', async () => {
+    await buildLabel('only', 'pinned');
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'pinned', 'bundle-00000000-0000-0000-0000-000000000000')).toBeNull();
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'pinned', 'not-a-bundle')).toBeNull();
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'missing-project')).toBeNull();
+  });
+
+  it('keeps builds without a project id out of the bundle store', async () => {
+    const cwd = resolveDioxusSandboxDir(runtimeDataDir);
+    const pending = signal<ReturnType<typeof fakeChild>>();
+    const spawnFn = vi.fn(() => {
+      const fake = fakeChild();
+      pending.resolve(fake);
+      return fake.process;
+    });
+    const build = buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn });
+    const fake = await pending.promise;
+    await writeBundle(cwd, 'adhoc');
+    fake.child.emit('close', 0, null);
+    const result = await build;
+    if (!result.ok) throw new Error(`build failed: ${result.message}`);
+    expect(result.bundleId).toBeNull();
+    expect(await getDioxusSandboxPreviewDir(runtimeDataDir, 'grace')).toBeNull();
+  });
+});
+
+describe('Dioxus sandbox build cancellation (P3-4)', () => {
+  it('aborts a queued build without spawning the compiler', async () => {
+    const gate = signal<ReturnType<typeof fakeChild>>();
+    const spawnFn = vi.fn(() => {
+      const fake = fakeChild();
+      gate.resolve(fake);
+      return fake.process;
+    });
+    const first = buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn });
+    const doomed = new AbortController();
+    doomed.abort();
+    const queued = buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn, signal: doomed.signal });
+    await expect(queued).resolves.toMatchObject({ ok: false, code: 'BUILD_CANCELLED' });
+    expect(spawnFn).not.toHaveBeenCalled();
+    const fake = await gate.promise;
+    fake.child.emit('close', 0, null);
+    await first;
+  });
+
+  it('aborts an in-flight build and kills the compiler child', async () => {
+    const gate = signal<ReturnType<typeof fakeChild>>();
+    const spawnFn = vi.fn(() => {
+      const fake = fakeChild();
+      gate.resolve(fake);
+      return fake.process;
+    });
+    const external = new AbortController();
+    const build = buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn, signal: external.signal });
+    const fake = await gate.promise;
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    external.abort();
+    await expect(build).resolves.toMatchObject({ ok: false, code: 'BUILD_CANCELLED' });
+    expect(fake.child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+});
+
 describe('Dioxus sandbox HTTP routes', () => {
   it('reads the authorized entry and serves only that project’s isolated snapshot', async () => {
     const projectsDir = path.join(runtimeDataDir, 'projects');
@@ -275,8 +507,15 @@ describe('Dioxus sandbox HTTP routes', () => {
       expect((await post({ entry: '../other.rs' })).status).toBe(400);
       const built = await post({ entry: 'Card.rs', css: ':root { color: teal; }' });
       expect(built.status).toBe(200);
-      const previewUrl = '/api/projects/p1/dioxus-sandbox/preview/index.html';
-      expect(await built.json()).toMatchObject({ ok: true, previewUrl, diagnostics: [], logs: '' });
+      const builtBody = (await built.json()) as { previewUrl: string; bundleId: string };
+      expect(builtBody).toMatchObject({
+        ok: true,
+        previewUrl: expect.stringMatching(/^\/api\/projects\/p1\/dioxus-sandbox\/preview\/bundle-[\da-f-]{36}\/index\.html$/),
+        bundleId: expect.stringMatching(/^bundle-[\da-f-]{36}$/),
+        diagnostics: [],
+        logs: '',
+      });
+      const previewUrl: string = builtBody.previewUrl;
       const index = await fetch(`${base}${previewUrl}`);
       expect(index.status).toBe(200);
       expect(await index.text()).toContain("import('./wasm/od_dioxus_sandbox.js')");
@@ -298,6 +537,194 @@ describe('Dioxus sandbox HTTP routes', () => {
       expect(await fs.readdir(path.join(projectsDir, 'p1'))).toEqual(['Card.rs']);
       expect(authorizeProjectRequest).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'p1', { mode: 'write', capability: 'writeFiles' });
       expect(authorizeProjectRequest).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'p1', { mode: 'read', allowNavigationQuery: true });
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+});
+
+describe('Dioxus sandbox HTTP hardening (P1-4, P2-4, P3-3, P3-4)', () => {
+  async function startTeamServer() {
+    const projectsDir = path.join(runtimeDataDir, 'projects');
+    await fs.mkdir(path.join(projectsDir, 'team1'), { recursive: true });
+    await fs.writeFile(path.join(projectsDir, 'team1', 'Card.rs'), artifact('team card').sourceRs);
+    // Team gate: only the exact workspace identity passes, via headers,
+    // navigation query, or the minted preview scope cookie (injected as
+    // headers by the route, so this mock cannot tell them apart).
+    const authorizeProjectRequest = vi.fn<AuthorizeProjectRequest>(async (req, res) => {
+      const get = (name: string): string | undefined => {
+        const value = typeof req.get === 'function' ? req.get(name) : undefined;
+        return typeof value === 'string' ? value : undefined;
+      };
+      const workspaceId = get('x-od-workspace-id') ?? req.query?.workspaceId;
+      const memberId = get('x-od-workspace-member-id') ?? req.query?.workspaceMemberId;
+      if (workspaceId === 'w1' && memberId === 'm1') return true;
+      res.sendStatus(403);
+      return false;
+    });
+    const app = express();
+    app.use(express.json());
+    clearDioxusSandboxPreviewScopesForTests();
+    registerDioxusSandboxRoutes(app, {
+      db: null,
+      paths: { RUNTIME_DATA_DIR: runtimeDataDir, PROJECTS_DIR: projectsDir },
+      projectStore: { getProject: (_db, id) => (id === 'team1' ? {} : null) },
+      projectFiles: { resolveProjectFilePath },
+      authorizeProjectRequest,
+      buildOptions: { ...toolchain, spawnFn: (_command, _args, options) => {
+        const cwd = options.cwd as string;
+        const { child, process } = fakeChild();
+        void writeBundle(cwd, 'team').then(() => {
+          child.emit('close', 0, null);
+        }, (err: unknown) => child.emit('error', err));
+        return process;
+      } },
+    });
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP address');
+    return { server, base: `http://127.0.0.1:${address.port}`, authorizeProjectRequest };
+  }
+
+  it('rejects unsafe source with 422 UNSAFE_SOURCE without spawning dx', async () => {
+    const { server, base } = await startTeamServer();
+    try {
+      const headers = {
+        'content-type': 'application/json',
+        'x-od-workspace-id': 'w1',
+        'x-od-workspace-member-id': 'm1',
+      };
+      const viaSource = await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
+        method: 'POST', headers, body: JSON.stringify({ sourceRs: 'let _ = std::env!("HOME");\nrsx! { div {} }' }),
+      });
+      expect(viaSource.status).toBe(422);
+      expect(await viaSource.json()).toMatchObject({ ok: false, code: 'UNSAFE_SOURCE' });
+      const viaEntry = await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
+        method: 'POST', headers, body: JSON.stringify({ entry: 'Card.rs' }),
+      });
+      // The stored entry is innocent, so the build proceeds to the toolchain.
+      expect(viaEntry.status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  it('serves a pinned bundle after rebuild and keeps latest resolving', async () => {
+    const { server, base } = await startTeamServer();
+    try {
+      const headers = {
+        'content-type': 'application/json',
+        'x-od-workspace-id': 'w1',
+        'x-od-workspace-member-id': 'm1',
+      };
+      const first = (await (await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
+        method: 'POST', headers, body: JSON.stringify({ entry: 'Card.rs' }),
+      })).json()) as { previewUrl: string; bundleId: string };
+      const second = (await (await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
+        method: 'POST', headers, body: JSON.stringify({ entry: 'Card.rs' }),
+      })).json()) as { previewUrl: string; bundleId: string };
+      expect(first.bundleId).not.toBe(second.bundleId);
+      const nav = '?workspaceId=w1&workspaceMemberId=m1';
+      // The first bundle survives the rebuild (grace retention, no 404 race).
+      expect((await fetch(`${base}${first.previewUrl}${nav}`)).status).toBe(200);
+      expect((await fetch(`${base}${second.previewUrl}${nav}`)).status).toBe(200);
+      expect((await fetch(`${base}/api/projects/team1/dioxus-sandbox/preview/index.html${nav}`)).status).toBe(200);
+      expect((await fetch(`${base}/api/projects/team1/dioxus-sandbox/preview/bundle-00000000-0000-0000-0000-000000000000/index.html${nav}`)).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  it('mints a preview scope on navigation and honors it for sub-resources', async () => {
+    const { server, base } = await startTeamServer();
+    try {
+      const headers = {
+        'content-type': 'application/json',
+        'x-od-workspace-id': 'w1',
+        'x-od-workspace-member-id': 'm1',
+      };
+      const built = (await (await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
+        method: 'POST', headers, body: JSON.stringify({ entry: 'Card.rs' }),
+      })).json()) as { previewUrl: string };
+      const nav = '?workspaceId=w1&workspaceMemberId=m1';
+      const assetPath = built.previewUrl.replace('/index.html', '/wasm/app_bg.wasm');
+      // No scope yet: a headerless, queryless asset fetch is forbidden.
+      expect((await fetch(`${base}${assetPath}`)).status).toBe(403);
+      const navigation = await fetch(`${base}${built.previewUrl}${nav}`);
+      expect(navigation.status).toBe(200);
+      const setCookies: string[] = typeof (navigation.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (navigation.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+        : [navigation.headers.get('set-cookie') ?? ''];
+      const setCookie = setCookies.join('; ');
+      expect(setCookie).toMatch(/od_dx_scope_[0-9a-f]{16}=/);
+      expect(setCookie).toMatch(/HttpOnly/i);
+      expect(setCookie).toMatch(/Path=\/api\/projects\/team1\/dioxus-sandbox\/preview\//);
+      const cookie = setCookie.split(';')[0]!;
+      // The cookie now carries the sub-resource load without any query.
+      const subResource = await fetch(`${base}${assetPath}`, { headers: { cookie } });
+      expect(subResource.status).toBe(200);
+      expect(await subResource.text()).toBe('team');
+      // A forged token for the same cookie name is still forbidden.
+      const forged = await fetch(`${base}${assetPath}`, { headers: { cookie: `${cookie.split('=')[0]}=forged` } });
+      expect(forged.status).toBe(403);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  it('cancels the build when the HTTP client disconnects', async () => {
+    const projectsDir = path.join(runtimeDataDir, 'projects');
+    await fs.mkdir(path.join(projectsDir, 'slow'), { recursive: true });
+    await fs.writeFile(path.join(projectsDir, 'slow', 'Card.rs'), artifact('slow').sourceRs);
+    let kills = 0;
+    const hanging = signal<ReturnType<typeof fakeChild>>();
+    const hangingSpawnFn = vi.fn(() => {
+      const fake = fakeChild();
+      fake.child.kill = vi.fn(() => {
+        kills += 1;
+        queueMicrotask(() => fake.child.emit('close', null, 'SIGKILL'));
+        return true;
+      });
+      hanging.resolve(fake);
+      return fake.process;
+    });
+    const app = express();
+    app.use(express.json());
+    registerDioxusSandboxRoutes(app, {
+      db: null,
+      paths: { RUNTIME_DATA_DIR: runtimeDataDir, PROJECTS_DIR: projectsDir },
+      projectStore: { getProject: (_db, id) => (id === 'slow' ? {} : null) },
+      projectFiles: { resolveProjectFilePath },
+      authorizeProjectRequest: async () => true,
+      buildOptions: { ...toolchain, spawnFn: hangingSpawnFn },
+    });
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP address');
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      const controller = new AbortController();
+      const pending = fetch(`${base}/api/projects/slow/dioxus-sandbox/build`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ entry: 'Card.rs' }),
+        signal: controller.signal,
+      });
+      await hanging.promise;
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      // The server-side slot is released and the compiler child is killed.
+      await vi.waitFor(() => expect(kills).toBeGreaterThan(0));
+      const followUpSpawnFn = vi.fn(() => {
+        const fake = fakeChild();
+        queueMicrotask(() => fake.child.emit('close', 0, null));
+        return fake.process;
+      });
+      await expect(buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn: followUpSpawnFn }))
+        .resolves.toMatchObject({ ok: false, code: 'OUTPUT_MISSING' });
+      expect(followUpSpawnFn).toHaveBeenCalledTimes(1);
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
     }
