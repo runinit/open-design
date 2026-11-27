@@ -7,12 +7,11 @@ import { createServer } from 'node:net';
 import path from 'node:path';
 import type { Duplex, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import { collectProcessTreePids, listProcessSnapshots, stopProcesses, terminateProcessGroup } from '@open-design/platform';
-import { load } from 'cheerio';
-// Wave 1: declaration-only until the package root export lands in Wave 2.
 import type {
   DevPreviewSessionInfo, DevPreviewStartRequest, DevPreviewStatusResponse, DevPreviewTemplate,
-} from '../../../packages/contracts/dist/api/dev-preview.js';
+} from '@open-design/contracts';
+import { collectProcessTreePids, listProcessSnapshots, stopProcesses, terminateProcessGroup } from '@open-design/platform';
+import { load } from 'cheerio';
 
 const LOOPBACK = '127.0.0.1';
 const DEFAULT_IDLE_MS = 600_000;

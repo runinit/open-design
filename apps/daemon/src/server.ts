@@ -893,7 +893,7 @@ import { registerDeliverableSyntaxToolRoutes } from './routes/deliverable-syntax
 import { registerDesignSystemToolRoutes } from './routes/design-system-tool.js';
 import { registerDeployRoutes, registerDeploymentCheckRoutes } from './routes/deploy.js';
 import { registerMediaRoutes } from './routes/media.js';
-import { registerProjectRoutes, registerProjectArtifactRoutes, registerProjectFileRoutes, registerProjectUploadRoutes, createEnforceWorkspaceProjectMutation } from './routes/project/index.js';
+import { applyUrlPreviewBridgesToHtml, registerProjectRoutes, registerProjectArtifactRoutes, registerProjectFileRoutes, registerProjectUploadRoutes, createEnforceWorkspaceProjectMutation } from './routes/project/index.js';
 import { registerProjectChatArtifactRoutes } from './routes/project/chat-artifacts.js';
 import { createChatArtifactBlobStore } from './chat-artifacts/blob-store.js';
 import { resolveChatArtifactQuota } from './chat-artifacts/quota.js';
@@ -919,8 +919,13 @@ import { registerRunRoutes } from './routes/runs.js';
 import { composeRunTerminalHooks, createRunNoticeLog } from './runtimes/run-notices.js';
 import { registerStrategyRolloutRoutes } from './routes/strategy-rollout.js';
 import { registerTerminalRoutes } from './routes/terminal.js';
+import { createDevPreviewUpgradeHandler, registerDevPreviewRoutes } from './routes/dev-preview.js';
+import { registerDioxusSandboxRoutes } from './routes/dioxus-sandbox.js';
+import { registerRustPreviewBridgeRoutes } from './routes/rust-preview-bridges.js';
 import { registerBrowserSessionRoutes } from './routes/browser-sessions.js';
 import { createTerminalService } from './terminals.js';
+import { createDevPreviewProxyService } from './dev-preview-proxy.js';
+import { shutdownDioxusSandbox } from './dioxus-sandbox.js';
 import { createBrowserSessionService } from './browser-sessions.js';
 import { registerSocialShareRoutes } from './routes/social-share.js';
 import { registerOpenDesignPublicMetadataRoutes } from './routes/open-design-public-metadata.js';
@@ -8575,6 +8580,7 @@ export async function startServer({
   // Interactive Terminal sessions (node-pty). In-memory, process-local, and
   // killed on daemon shutdown — see shutdownDaemonRuns below.
   const terminalService = createTerminalService();
+  const devPreviewProxy = createDevPreviewProxyService();
   const browserSessionService = createBrowserSessionService();
 
   // Tracks runs whose finalized assistant message has already been forwarded
@@ -9365,6 +9371,7 @@ export async function startServer({
     db,
     publicFileMutations,
     stopPublicFilesBeforeDelete,
+    stopDevPreview: devPreviewProxy.stop,
     design,
     // Test seam for the POST /api/projects preparation deadline; production
     // keeps the route's 15s default when the variable is unset or invalid.
@@ -9619,6 +9626,36 @@ export async function startServer({
     projectStore: projectStoreDeps,
     projectFiles: projectFileDeps,
     terminals: terminalService,
+    authorizeProjectRequest,
+  });
+  const devPreviewDeps = {
+    devPreviewProxy,
+    getProjectDir(projectId: string): string | null {
+      const project = getProject(db, projectId);
+      return project ? resolveProjectDir(pathDeps.PROJECTS_DIR, project.id, project.metadata) : null;
+    },
+    getDaemonPort: () => resolvedPort,
+    authorizeProjectRequest,
+  };
+  registerDevPreviewRoutes(app, {
+    ...devPreviewDeps,
+    applyPreviewBridge: (html, mime, req) =>
+      applyUrlPreviewBridgesToHtml(html, mime, req.query.odPreviewBridge, req.query.odMotionPreview),
+  });
+  registerDioxusSandboxRoutes(app, {
+    db,
+    paths: pathDeps,
+    projectStore: projectStoreDeps,
+    projectFiles: projectFileDeps,
+    authorizeProjectRequest,
+    isDaemonShuttingDown: () => daemonShuttingDown,
+  });
+  registerRustPreviewBridgeRoutes(app, {
+    db,
+    http: httpDeps,
+    paths: pathDeps,
+    projectStore: projectStoreDeps,
+    projectFiles: projectFileDeps,
     authorizeProjectRequest,
   });
   registerBrowserSessionRoutes(app, {
@@ -18824,6 +18861,10 @@ export async function startServer({
           console.warn('[codex] closed-thread cleanup shutdown deadline reached', cleanupDrain);
         }
         await terminalService.shutdownActive();
+        await Promise.all([
+          devPreviewProxy.shutdownActive(),
+          shutdownDioxusSandbox(RUNTIME_DATA_DIR),
+        ]);
         await browserSessionService.shutdownActive();
         await telemetry.flushStockTelemetry();
         await design.analytics.shutdown();
@@ -18833,6 +18874,12 @@ export async function startServer({
     let server;
     try {
       server = app.listen(port, host);
+      server.on('upgrade', createDevPreviewUpgradeHandler({
+        ...devPreviewDeps,
+        hasDaemonApiAccess: (req) => !apiTokenAuthEnabled
+          || isLoopbackPeerAddress(req.socket.remoteAddress)
+          || isApiTokenAuthorization(req.headers.authorization),
+      }));
       server.once('listening', () => {
         // Widen the between-request idle window so kept-alive sockets
         // belonging to chat/SSE clients survive the gaps between bursts.

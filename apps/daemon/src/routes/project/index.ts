@@ -345,6 +345,8 @@ function assertProjectCreatePreparationWithinDeadline(
 export interface RegisterProjectRoutesDeps extends RouteDeps<'db' | 'design' | 'http' | 'paths' | 'projectStore' | 'projectFiles' | 'conversations' | 'templates' | 'status' | 'events' | 'ids' | 'telemetry' | 'appConfig' | 'agents' | 'validation' | 'collabSync'> {
   /** Stop public bindings before any catalog/local deletion; production supplies this capability. */
   stopPublicFilesBeforeDelete?: CommentFileDeletion;
+  /** Reap the live preview when the project itself (not just a workspace binding) is deleted. */
+  stopDevPreview?: (projectId: string) => Promise<void>;
   publicFileMutations?: PublicFileMutations;
   /**
    * Request-wide deadline for the read-only preparation POST /api/projects
@@ -1830,7 +1832,7 @@ function injectUrlPreviewBridge(
   return injectBeforeBodyClose(html, 'data-od-url-snapshot-bridge', URL_PREVIEW_SNAPSHOT_BRIDGE);
 }
 
-function applyUrlPreviewBridgesToHtml(
+export function applyUrlPreviewBridgesToHtml(
   transformed: string | Buffer,
   mime: string,
   requestedBridge: unknown,
@@ -3885,6 +3887,7 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
         await stagedDelete?.rollback();
         throw error;
       }
+      await Promise.all(finalProjectIds.filter((id) => !getProject(db, id)).map(stopDeletedProjectPreview));
       await stagedDelete?.commit();
       res.json({ ok: true, deletedProjectIds: projectIds });
     } catch (err: any) {
@@ -5624,6 +5627,15 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
     }
   });
 
+  async function stopDeletedProjectPreview(projectId: string): Promise<void> {
+    try {
+      await ctx.stopDevPreview?.(projectId);
+    } catch (error) {
+      // The project row is already gone; don't report the deletion as undone.
+      console.warn('[od] failed to stop the deleted project\'s dev preview', error);
+    }
+  }
+
   app.delete('/api/projects/:id', publicFileMutationHandler(ctx.publicFileMutations, async (req, res) => {
     try {
       const project = getProject(db, req.params.id);
@@ -5681,6 +5693,7 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
       // billing and writes into a directory that no longer exists (#5468).
       await cancelRunsOwnedBy(design.runs, { projectId: project.id });
       dbDeleteProject(db, req.params.id);
+      await stopDeletedProjectPreview(project.id);
       await removeProjectDir(PROJECTS_DIR, req.params.id).catch(() => {});
       const body: ProjectDeleteResponse = { ok: true, ...(shareResiduals?.length ? { shareResiduals } : {}) };
       res.json(body);

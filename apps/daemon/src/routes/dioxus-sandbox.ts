@@ -26,6 +26,7 @@ export interface RegisterDioxusSandboxRoutesDeps extends RouteDeps<'db'> {
     resolveProjectFilePath: (projectsRoot: string, projectId: string, entry: string, metadata?: unknown) => Promise<{ filePath: string }>;
   };
   authorizeProjectRequest: AuthorizeProjectRequest;
+  isDaemonShuttingDown?: () => boolean;
   buildOptions?: Omit<DioxusSandboxBuildOptions, 'artifact' | 'projectId' | 'release'>;
 }
 
@@ -124,6 +125,12 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
       if (!source.trim()) return sendApiError(res, 400, 'BAD_REQUEST', 'Rust source is empty');
     }
 
+    if (deps.isDaemonShuttingDown?.()) {
+      return res.status(503).json({
+        ok: false, code: 'BUILD_CANCELLED', message: 'Dioxus sandbox is shutting down',
+        durationMs: 0, diagnostics: [], logs: '',
+      });
+    }
     const result = await buildDioxusSandbox(runtimeDataDir, {
       ...deps.buildOptions,
       projectId,

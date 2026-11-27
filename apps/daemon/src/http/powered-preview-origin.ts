@@ -37,9 +37,9 @@ function isProjectPreviewHost(hostname: string | undefined): boolean {
 
 /**
  * Project preview hosts are reserved for GETs of that project's powered
- * files and live preview app. Check both the target and browser source before
- * any API exception; a preview cannot regain daemon access by targeting the
- * normal loopback host.
+ * files, live preview app and Dioxus sandbox assets. Check the target and
+ * source before any API exception; a preview cannot regain daemon access by
+ * targeting the normal loopback host.
  * The hostname hash names an origin, rather than granting project authority.
  */
 export function projectPoweredPreviewOriginDecision(
@@ -56,7 +56,7 @@ export function projectPoweredPreviewOriginDecision(
   if (!daemonPort || target?.port !== String(daemonPort) || request.method !== 'GET') {
     return 'reject';
   }
-  const match = /^\/api\/projects\/([^/]+)\/(?:powered\/.+|dev-preview\/app(?:\/.*)?)$/u.exec(request.path);
+  const match = /^\/api\/projects\/([^/]+)\/(?:(?:powered|dioxus-sandbox\/preview)\/.+|dev-preview\/app(?:\/.*)?)$/u.exec(request.path);
   if (!match) return 'reject';
   let projectId: string;
   try {

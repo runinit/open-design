@@ -424,6 +424,9 @@ const SUBCOMMAND_MAP = {
   brand: runBrand,
   brands: runBrand,
   project: runProject,
+  'dev-preview': runDevPreview,
+  'dioxus-sandbox': runDioxusSandbox,
+  'rust-previews': runRustPreviews,
   strategy: runStrategy,
   workspace: runWorkspace,
   automation: runAutomation,
@@ -1234,6 +1237,11 @@ function printRootHelp() {
 
   od ui <list|show|respond|revoke|prefill> [args]
       Read and answer GenUI surfaces (form / choice / confirmation / oauth-prompt) headlessly.
+
+  od dev-preview <status|start|stop> <projectId> [--json]
+  od dioxus-sandbox <status|build> [args]
+  od rust-previews <detect|snapshots> <projectId> [--json]
+      Manage Rust UI previews through the daemon.
 
   od chat new --project <id> [--seed-from <cid>] [--fork-after <mid>] [--title "<t>"] [--json]
       Create a Side Chat: a new conversation that inherits another
@@ -6740,6 +6748,77 @@ and bare marketplace names resolved through configured registry sources.`);
 
 async function projectDaemonUrl(flags) {
   return cliDaemonUrl(flags);
+}
+
+function runDevPreview(args: string[]) {
+  return runRustPreviewCommand('dev-preview', args, {
+    status: '<projectId>', start: '<projectId> [--template dx|trunk|leptos]', stop: '<projectId>',
+  });
+}
+
+function runDioxusSandbox(args: string[]) {
+  return runRustPreviewCommand('dioxus-sandbox', args, { status: '', build: '<projectId> --entry <path>' });
+}
+
+function runRustPreviews(args: string[]) {
+  return runRustPreviewCommand('rust-previews', args, { detect: '<projectId>', snapshots: '<projectId>' });
+}
+
+async function runRustPreviewCommand(
+  command: 'dev-preview' | 'dioxus-sandbox' | 'rust-previews',
+  args: string[],
+  actions: Record<string, string>,
+) {
+  const [action, ...rest] = args;
+  if (!action || action === 'help' || args.includes('--help') || args.includes('-h')) {
+    const usage = Object.entries(actions)
+      .map(([name, params]) => `  od ${command} ${name}${params ? ' ' + params : ''} [--json]`);
+    console.log(['Usage:', ...usage].join('\n'));
+    console.log('Options: --daemon-url <url>, --workspace <id> --workspace-member <id>');
+    if (!action) process.exitCode = 2;
+    return;
+  }
+  if (!Object.hasOwn(actions, action)) {
+    return exitWithStructuredError({ code: 'invalid-args', message: `Unknown action: ${action}. Run od ${command} --help.` });
+  }
+  const sandboxStatus = command === 'dioxus-sandbox' && action === 'status';
+  const stringFlags = new Set(['daemon-url', 'workspace', 'workspace-member']);
+  if (action === 'start') stringFlags.add('template');
+  if (action === 'build') stringFlags.add('entry');
+  let flags;
+  try {
+    flags = parseFlags(rest, { string: stringFlags, boolean: new Set(['json']) });
+  } catch (error) {
+    return exitWithStructuredError({ code: 'invalid-args', message: error instanceof Error ? error.message : String(error) });
+  }
+  const ids = positionalArgs(rest, stringFlags);
+  if (ids.length !== (sandboxStatus ? 0 : 1) || (!sandboxStatus && !ids[0]?.trim())) {
+    return exitWithStructuredError({ code: 'invalid-args', message: sandboxStatus ? 'Unexpected project ID.' : 'Expected one project ID.' });
+  }
+  if (action === 'build' && (!flags.entry || flags.entry.startsWith('--'))) {
+    return exitWithStructuredError({ code: 'invalid-args', message: 'Pass --entry <path> to build a Dioxus component.' });
+  }
+  const base = (await projectDaemonUrl(flags)).replace(/\/$/, '');
+  const workspaceHeaders = workspaceHeadersFromExplicitFlags(flags) ?? {};
+  const route = sandboxStatus ? '/api/dioxus-sandbox/status'
+    : `/api/projects/${encodeURIComponent(ids[0]!)}/${command}/${action}`;
+  const body = action === 'start' ? { template: flags.template }
+    : action === 'build' ? { entry: flags.entry } : action === 'stop' ? {} : undefined;
+  try {
+    const response = await fetch(base + route, body === undefined ? { headers: workspaceHeaders } : {
+      method: 'POST', headers: { ...workspaceHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok) {
+      process.exitCode = 1;
+      if (flags.json) console.log(JSON.stringify(result ?? { ok: false, status: response.status }));
+      else console.error(result?.error?.message ?? result?.message ?? `Daemon returned HTTP ${response.status}`);
+      return;
+    }
+    console.log(JSON.stringify(result, null, flags.json ? 0 : 2));
+  } catch {
+    return exitWithStructuredError({ code: 'daemon-not-running', message: `Failed to reach daemon at ${base}.` });
+  }
 }
 
 function printShareUsage() {
