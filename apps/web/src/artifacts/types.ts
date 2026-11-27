@@ -2,6 +2,7 @@ export type ArtifactKind =
   | 'html'
   | 'deck'
   | 'react-component'
+  | 'dioxus-component'
   | 'markdown-document'
   | 'svg'
   | 'diagram'
@@ -13,6 +14,7 @@ export type ArtifactRendererId =
   | 'html'
   | 'deck-html'
   | 'react-component'
+  | 'dioxus-component'
   | 'markdown'
   | 'svg'
   | 'diagram'
@@ -25,6 +27,7 @@ export type ArtifactExportKind =
   | 'pdf'
   | 'zip'
   | 'jsx'
+  | 'rs'
   | 'md'
   | 'svg'
   | 'txt';
