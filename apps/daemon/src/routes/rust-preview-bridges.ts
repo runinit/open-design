@@ -1,5 +1,6 @@
 import type { Express, Request, Response } from 'express';
 import type { AuthorizeProjectRequest, AuthorizeProjectRequestOptions } from '../collab/project-request-authority.js';
+import { requireLocalDaemonRequest } from '../http/local-daemon-request.js';
 import type { RouteDeps } from '../server-context.js';
 import {
   captureNativeRustPreviewSnapshot,
@@ -16,7 +17,7 @@ export interface RegisterRustPreviewBridgeRoutesDeps extends RouteDeps<'db' | 'p
   http: Pick<RouteDeps<'http'>['http'], 'sendApiError'>;
   paths: Pick<RouteDeps<'paths'>['paths'], 'PROJECTS_DIR'>;
   authorizeProjectRequest: AuthorizeProjectRequest;
-  captureOptions?: Pick<CaptureNativeRustSnapshotOptions, 'spawnFn' | 'timeoutMs'>;
+  captureOptions?: Pick<CaptureNativeRustSnapshotOptions, 'spawnFn' | 'timeoutMs' | 'daemonAllowNativeSnapshot'>;
 }
 
 export function registerRustPreviewBridgeRoutes(app: Express, deps: RegisterRustPreviewBridgeRoutesDeps): void {
@@ -64,7 +65,9 @@ export function registerRustPreviewBridgeRoutes(app: Express, deps: RegisterRust
     }).end(png.bytes);
   });
 
-  app.post(`${base}/snapshots/capture`, async (req: Request<{ id: string }>, res) => {
+  // This is a local toolchain action, not permission for a remote workspace
+  // member to run the daemon user's Rust compiler on arbitrary input.
+  app.post(`${base}/snapshots/capture`, requireLocalDaemonRequest, async (req: Request<{ id: string }>, res) => {
     const projectDir = await authorizedProjectDir(req, res, { mode: 'write', capability: 'writeFiles' });
     if (!projectDir) return;
     let request: NativeRustSnapshotRequest;

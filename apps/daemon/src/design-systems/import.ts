@@ -128,7 +128,10 @@ const MAX_SOURCE_TOKENS = 80;
 const COMPONENT_EXTENSIONS = new Set(['.tsx', '.jsx', '.vue', '.svelte', '.rs', '.slint']);
 const ASSET_EXTENSIONS = new Set(['.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico']);
 const FONT_EXTENSIONS = new Set(['.woff', '.woff2', '.ttf', '.otf']);
-const COMPONENT_NAMES = ['Button', 'Input', 'Card', 'Navbar', 'Nav', 'Sidebar', 'Dialog', 'Badge'];
+// Original JS/TS component signals, in order. Rust scanners extend (never
+// reorder) this list with Rust-specific component names below.
+const COMPONENT_NAMES = ['Button', 'Input', 'Card', 'Nav', 'Navbar', 'Sidebar'];
+const RUST_COMPONENT_NAMES = [...COMPONENT_NAMES, 'Dialog', 'Badge'];
 const RUST_UI_TECH = new Set([
   'dioxus', 'dioxus-primitives', 'dioxus-components', 'rust-ui', 'leptos', 'slint', 'iced',
   'gpui', 'egui', 'eframe', 'freya', 'makepad-widgets', 'ratatui', 'tailwindcss',
@@ -477,6 +480,8 @@ function findComponentSignals(files: ProjectFile[], isRustUiRegistry: boolean): 
   for (const file of files) {
     const ext = path.extname(file.relPath).toLowerCase();
     if (!COMPONENT_EXTENSIONS.has(ext)) continue;
+    const isRustFile = ext === '.rs' || ext === '.slint';
+    const names = isRustFile ? RUST_COMPONENT_NAMES : COMPONENT_NAMES;
     const relPath = normalizeRel(file.relPath);
     const basename = path.basename(file.relPath, path.extname(file.relPath)).toLowerCase();
     const stem = ext === '.rs' && basename === 'mod'
@@ -486,8 +491,8 @@ function findComponentSignals(files: ProjectFile[], isRustUiRegistry: boolean): 
     const declaredComponent = isRustUiRegistry && relPath.startsWith('rust-ui-files/components/')
       ? parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join('')
       : undefined;
-    const component = COMPONENT_NAMES.find((name) => stem === name.toLowerCase())
-      ?? COMPONENT_NAMES.find((name) => ext === '.rs' || ext === '.slint'
+    const component = names.find((name) => stem === name.toLowerCase())
+      ?? names.find((name) => isRustFile
         ? parts.includes(name.toLowerCase())
         : stem.includes(name.toLowerCase()))
       ?? declaredComponent;

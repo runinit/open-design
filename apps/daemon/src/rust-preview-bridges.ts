@@ -2,6 +2,19 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { constants, type Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+// Type-only bridge until packages/contracts/src/index.ts re-exports
+// ./api/rust-previews.js (Wave 2 R4); erased at runtime, so no cross-package
+// runtime coupling. R4 should switch this to '@open-design/contracts'.
+// NOTE: points at built declarations because tsconfig rootDir forbids
+// importing contracts sources directly into the daemon program.
+import type {
+  RustPreviewCapabilities,
+  RustPreviewMode,
+  RustPreviewSnapshotCaptureRequest,
+  RustPreviewSnapshotCaptureResponse,
+  RustPreviewSnapshotEntry,
+  RustPreviewSnapshotFailure,
+} from '../../../packages/contracts/dist/api/rust-previews.js';
 import {
   detectRustUiFramework,
   readCargoManifest,
@@ -19,25 +32,9 @@ const MAX_LOG_LENGTH = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const TEST_NAME = /^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$/;
 
-export type RustPreviewMode = 'wasm-dev-server' | 'ratatui-pty' | 'native-snapshot' | 'none';
+export type { RustPreviewMode, RustPreviewSnapshotEntry };
 
-export interface RustPreviewSnapshotEntry {
-  name: string;
-  label?: string;
-  framework: RustUiFramework | null;
-  capturedAt: string;
-  width?: number;
-  height?: number;
-  sizeBytes: number;
-}
-
-export interface RustPreviewCapabilities {
-  mode: RustPreviewMode;
-  framework: RustUiFramework | null;
-  bins: string[];
-  examples: string[];
-  snapshots: RustPreviewSnapshotEntry[];
-}
+export type { RustPreviewCapabilities };
 
 export function validateNativeRustSnapshotFilename(value: unknown): value is string {
   return typeof value === 'string' && PNG_FILENAME.test(value);
@@ -243,11 +240,12 @@ export async function detectRustPreviewCapabilities(projectDir: string): Promise
   return { ...detection, bins, examples, snapshots };
 }
 
-export interface NativeRustSnapshotRequest {
-  mode: 'example' | 'test';
-  target: string;
-  outputName: string;
-  label?: string;
+export interface NativeRustSnapshotRequest extends RustPreviewSnapshotCaptureRequest {
+  /**
+   * Per-request confirmation. This is never sufficient on its own: capture
+   * additionally requires daemon-side opt-in (see
+   * {@link CaptureNativeRustSnapshotOptions.daemonAllowNativeSnapshot}).
+   */
   allowNativeSnapshot?: boolean;
 }
 
@@ -255,13 +253,17 @@ export interface CaptureNativeRustSnapshotOptions extends NativeRustSnapshotRequ
   spawnFn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * Daemon-side opt-in for native snapshot capture. The request body's
+   * `allowNativeSnapshot` flag may confirm a capture but can never enable
+   * one without this flag or `OD_ENABLE_NATIVE_RUST_SNAPSHOT=1`.
+   */
+  daemonAllowNativeSnapshot?: boolean;
 }
 
-type SnapshotFailure = 'BAD_REQUEST' | 'SNAPSHOT_DISABLED' | 'SNAPSHOT_FAILED' | 'SNAPSHOT_TIMEOUT' | 'INVALID_SNAPSHOT';
+type SnapshotFailure = RustPreviewSnapshotFailure;
 
-export type CaptureNativeRustSnapshotResult =
-  | { ok: true; snapshot: RustPreviewSnapshotEntry; durationMs: number; logs: string }
-  | { ok: false; code: SnapshotFailure; message: string; logs?: string };
+export type CaptureNativeRustSnapshotResult = RustPreviewSnapshotCaptureResponse;
 
 export function validateNativeRustSnapshotRequest(input: unknown): NativeRustSnapshotRequest {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Snapshot request body is required');
@@ -284,6 +286,27 @@ export function validateNativeRustSnapshotRequest(input: unknown): NativeRustSna
 
 type CargoResult = { code: SnapshotFailure; message: string; logs: string } | { logs: string };
 
+/**
+ * Scrubbed allowlisted environment for snapshot `cargo` children. Native
+ * snapshot targets are compiled Rust code that can read its process
+ * environment (including `env!` at compile time), so only toolchain and
+ * OS-session variables cross the boundary: never daemon auth tokens
+ * (`OD_API_TOKEN`) or LLM provider keys.
+ */
+export function buildNativeSnapshotEnv(output: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { OD_SNAPSHOT_OUT: output };
+  for (const key of [
+    'PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'SystemDrive',
+    'CARGO_HOME', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN',
+    'TMP', 'TEMP', 'TMPDIR',
+    'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR',
+    'LANG', 'LC_ALL',
+  ]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
 function runSnapshotCargo(
   cwd: string,
   output: string,
@@ -303,7 +326,7 @@ function runSnapshotCargo(
       shell: false,
       detached,
       windowsHide: true,
-      env: { ...process.env, OD_SNAPSHOT_OUT: output },
+      env: buildNativeSnapshotEnv(output),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const append = (chunk: string) => { logs = (logs + chunk).slice(-MAX_LOG_LENGTH); };
@@ -390,8 +413,13 @@ export async function captureNativeRustPreviewSnapshot(
   } catch (err) {
     return { ok: false, code: 'BAD_REQUEST', message: String((err as Error).message) };
   }
-  if (request.allowNativeSnapshot !== true && process.env.OD_ENABLE_NATIVE_RUST_SNAPSHOT !== '1') {
-    return { ok: false, code: 'SNAPSHOT_DISABLED', message: 'Native snapshot capture requires explicit opt-in and runs trusted Rust code' };
+  // P1-1: the request body's allowNativeSnapshot flag is only a per-request
+  // confirmation. It can never enable capture on its own; daemon-side opt-in
+  // (deployment config or OD_ENABLE_NATIVE_RUST_SNAPSHOT=1) is required.
+  const daemonOptIn = options.daemonAllowNativeSnapshot === true
+    || process.env.OD_ENABLE_NATIVE_RUST_SNAPSHOT === '1';
+  if (!daemonOptIn || request.allowNativeSnapshot !== true) {
+    return { ok: false, code: 'SNAPSHOT_DISABLED', message: 'Native snapshot capture requires explicit daemon-side opt-in and runs trusted Rust code' };
   }
 
   const started = Date.now();

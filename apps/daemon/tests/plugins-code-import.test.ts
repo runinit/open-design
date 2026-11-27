@@ -182,6 +182,23 @@ describe('runCodeImport', () => {
     expect(index).toMatchObject({ framework: 'vite', packageManager: 'yarn', routes: { kind: 'vite-router' } });
   });
 
+  it('walks target/ in a JS repo but still skips it for a Cargo repo (P3-6)', async () => {
+    await writeFile(path.join(repo, 'package.json'), JSON.stringify({ name: 'js-app' }));
+    await mkdir(path.join(repo, 'target'), { recursive: true });
+    await writeFile(path.join(repo, 'target', 'bundle.ts'), 'export const x = 1;\n');
+    await writeFile(path.join(repo, 'index.ts'), 'export {};\n');
+    const jsIndex = await runCodeImport({ repoPath: repo, cwd });
+    expect(jsIndex.files.map((file) => file.path).sort()).toEqual([
+      'index.ts', 'package.json', 'target/bundle.ts',
+    ]);
+    expect(jsIndex.skipped.some((entry) => entry.path === 'target')).toBe(false);
+
+    await writeFile(path.join(repo, 'Cargo.toml'), '[package]\nname = "fixture"\n');
+    const cargoIndex = await runCodeImport({ repoPath: repo, cwd });
+    expect(cargoIndex.files.some((file) => file.path.startsWith('target/'))).toBe(false);
+    expect(cargoIndex.skipped).toContainEqual({ path: 'target', reason: 'directory-skiplist' });
+  });
+
   it('throws when repoPath is not a directory', async () => {
     await expect(runCodeImport({ repoPath: path.join(repo, 'no-such-dir'), cwd }))
       .rejects.toThrow(/not a directory/);

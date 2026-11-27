@@ -12,7 +12,9 @@ import { DESIGN_SYSTEMS_USAGE } from '../src/cli-help/design-systems-cli-help.js
 import { closeDatabase, getWorkspaceResource, openDatabase } from '../src/db.js';
 import { importLocalDesignSystemProject } from '../src/design-systems/import.js';
 import { listDesignSystems } from '../src/design-systems/index.js';
-import { importRustUiDesignSystemProject, parseRustUiReference, type RustUiFetch } from '../src/design-systems/rustui-import.js';
+import { importRustUiDesignSystemProject, parseRustUiReference } from '../src/design-systems/rustui-import.js';
+import type { RustUiFetch } from '../src/design-systems/rustui-import.js';
+import { createValidatingLookup, registryAddressesAllowed } from '../src/design-systems/rustui-import.js';
 import { isLocalSameOrigin } from '../src/origin-validation.js';
 import { registerStaticResourceRoutes, type RegisterStaticResourceRoutesDeps } from '../src/routes/static-resource.js';
 
@@ -224,6 +226,18 @@ describe('Rust UI design-system import', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses loopback fetches aimed at the daemon port but allows other loopback ports (P3-7)', async () => {
+    const fetchImpl = registry({ [ITEM]: { name: 'button', cssVars: { light: { primary: '#123456' } } } });
+    await expect(importRustUiDesignSystemProject('http://127.0.0.1:9/button.json', root, output, {
+      fetchImpl, forbiddenLoopbackPort: 9,
+    })).rejects.toMatchObject({ ...BAD_REQUEST, message: expect.stringContaining('daemon loopback port') });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await expect(importRustUiDesignSystemProject('http://127.0.0.1:9/button.json', root, output, {
+      fetchImpl,
+    })).rejects.toThrow();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('fetches an explicitly selected loopback registry but does not follow redirects', async () => {
     const visited: string[] = [];
     const server = createServer((req, res) => {
@@ -396,6 +410,95 @@ describe('Rust UI design-system import', () => {
     expect(await readJson(result.dir, 'source/scanned-files.json')).toMatchObject({
       files: expect.arrayContaining([expect.objectContaining({ path: 'Cargo.toml', kind: 'package' })]),
     });
+  });
+
+  it('keeps JS component signals on the original name set while Rust files gain Dialog/Badge (P3-6)', async () => {
+    const source = path.join(root, 'js-app');
+    await writeFixture(source, {
+      'package.json': JSON.stringify({ name: 'js-app' }),
+      'src/components/Button.tsx': 'export const Button = () => null;',
+      'src/components/Nav.tsx': 'export const Nav = () => null;',
+      'src/components/Sidebar.tsx': 'export const Sidebar = () => null;',
+      'src/components/Dialog.tsx': 'export const Dialog = () => null;',
+      'src/components/Badge.tsx': 'export const Badge = () => null;',
+      'src/components/feature_card.rs': 'pub fn Card() {}',
+      'src/components/confirm_dialog.slint': 'export component ConfirmDialog {}',
+    });
+    const result = await importLocalDesignSystemProject(source, output);
+    const design = await readFile(path.join(result.dir, 'DESIGN.md'), 'utf8');
+    for (const name of ['Button', 'Nav', 'Sidebar', 'Card']) {
+      expect(design).toContain(`${name}:`);
+    }
+    expect(design).toContain('Dialog: `src/components/confirm_dialog.slint`');
+    expect(design).not.toContain('Dialog: `src/components/Dialog.tsx`');
+    expect(design).not.toContain('Badge: `src/components/Badge.tsx`');
+  });
+});
+
+describe('Rust UI DNS-level SSRF gate (P3-9)', () => {
+  it.each([
+    '10.0.0.1', '172.16.0.5', '192.168.1.1', '169.254.169.254',
+    '0.0.0.0', '127.0.0.1', '224.0.0.1', '192.0.2.1',
+  ])('blocks private/reserved IPv4 %s', (address) => {
+    expect(registryAddressesAllowed('registry.example', [{ address }])).toBe(false);
+  });
+
+  it.each([
+    '::ffff:127.0.0.1', '::ffff:10.0.0.1', '::ffff:192.168.1.1', '::ffff:0.0.0.0',
+  ])('blocks IPv4-mapped IPv6 %s', (address) => {
+    expect(registryAddressesAllowed('registry.example', [{ address }])).toBe(false);
+  });
+
+  it.each(['fc00::1', 'fd00::1', 'fe80::1', '::1', '2001:db8::1', 'ff02::1'])(
+    'blocks non-global IPv6 %s', (address) => {
+      expect(registryAddressesAllowed('registry.example', [{ address }])).toBe(false);
+    });
+
+  it('blocks mixed answer sets when any address is private', () => {
+    expect(registryAddressesAllowed('registry.example', [
+      { address: '8.8.8.8' }, { address: '10.0.0.1' },
+    ])).toBe(false);
+    expect(registryAddressesAllowed('registry.example', [])).toBe(false);
+  });
+
+  it('permits exclusively public answers', () => {
+    expect(registryAddressesAllowed('registry.example', [
+      { address: '8.8.8.8' }, { address: '1.1.1.1' },
+    ])).toBe(true);
+    expect(registryAddressesAllowed('registry.example', [{ address: '2606:4700:4700::1111' }])).toBe(true);
+  });
+
+  it('restricts localhost to loopback answers', () => {
+    expect(registryAddressesAllowed('localhost', [{ address: '127.0.0.1' }])).toBe(true);
+    expect(registryAddressesAllowed('localhost', [{ address: '::1' }])).toBe(true);
+    expect(registryAddressesAllowed('localhost', [{ address: '93.184.216.34' }])).toBe(false);
+    expect(registryAddressesAllowed('localhost', [{ address: '10.0.0.1' }])).toBe(false);
+  });
+
+  it('validatingLookup rejects prohibited resolutions and passes public ones through', async () => {
+    const resolve = (addresses: Array<{ address: string; family: number }>) =>
+      vi.fn((_hostname: string, _options: unknown, callback: (err: null, addresses: unknown) => void) => {
+        callback(null, addresses);
+      });
+    const lookupPrivate = createValidatingLookup(resolve([{ address: '10.0.0.1', family: 4 }]) as never);
+    await expect(new Promise((_, reject) => lookupPrivate(
+      'registry.example', { all: true } as never, ((err: unknown) => err ? reject(err) : undefined) as never,
+    ))).rejects.toThrow('prohibited address');
+
+    const publicAddresses = [{ address: '8.8.8.8', family: 4 }];
+    const lookupPublic = createValidatingLookup(resolve(publicAddresses) as never);
+    const all = await new Promise<unknown>((resolvePromise, reject) => lookupPublic(
+      'registry.example',
+      { all: true } as never,
+      ((err: unknown, addresses: unknown) => err ? reject(err) : resolvePromise(addresses)) as never,
+    ));
+    expect(all).toEqual(publicAddresses);
+    const first = await new Promise<unknown>((resolvePromise, reject) => lookupPublic(
+      'registry.example',
+      {} as never,
+      ((err: unknown, address: unknown) => err ? reject(err) : resolvePromise(address)) as never,
+    ));
+    expect(first).toBe('8.8.8.8');
   });
 });
 
