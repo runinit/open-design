@@ -1,6 +1,6 @@
 import type { Express } from 'express';
 import type { RouteDeps } from '../server-context.js';
-import type { createTerminalService } from '../terminals.js';
+import { parseRatatuiPreviewPreset, type createTerminalService, type RatatuiPreviewPreset } from '../terminals.js';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
 
 export interface RegisterTerminalRoutesDeps
@@ -15,9 +15,8 @@ export interface RegisterTerminalRoutesDeps
  * The transport deliberately mirrors the chat-run lifecycle: output streams
  * down over SSE (reusing `createSseResponse` with `Last-Event-ID` replay),
  * keystrokes and resizes flow back up over plain POST. No WebSocket. The
- * PTY runs the user's shell rooted at the project working directory, so both
- * the web `<TerminalViewer>` and `od shell` get the same shell as a hand-off
- * editor would open.
+ * PTY normally runs the user's shell at the project root, just as a hand-off
+ * editor would. A validated Ratatui preset runs Cargo directly instead.
  */
 export function registerTerminalRoutes(app: Express, ctx: RegisterTerminalRoutesDeps) {
   const { db, terminals, authorizeProjectRequest } = ctx;
@@ -61,6 +60,14 @@ export function registerTerminalRoutes(app: Express, ctx: RegisterTerminalRoutes
       { mode: 'write', capability: 'writeFiles' },
     )) return;
     const body = req.body || {};
+    let preset: RatatuiPreviewPreset | undefined;
+    if (body.preset != null) {
+      try {
+        preset = parseRatatuiPreviewPreset(body.preset);
+      } catch (err) {
+        return sendApiError(res, 400, 'BAD_REQUEST', err instanceof Error ? err.message : String(err));
+      }
+    }
     const cwd = resolveProjectDir(PROJECTS_DIR, project.id, project.metadata);
     try {
       const session = await terminals.create({
@@ -68,7 +75,7 @@ export function registerTerminalRoutes(app: Express, ctx: RegisterTerminalRoutes
         cwd,
         cols: body.cols,
         rows: body.rows,
-        shell: typeof body.shell === 'string' ? body.shell : null,
+        ...(preset ? { preset } : { shell: typeof body.shell === 'string' ? body.shell : null }),
       });
       res.json({ terminal: terminals.statusBody(session) });
     } catch (err: any) {

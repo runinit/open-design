@@ -43,12 +43,59 @@ export function resolveShell(requested?: string | null): string {
   return process.env.SHELL || '/bin/bash';
 }
 
+export interface RatatuiPreviewPreset {
+  kind: 'ratatui-preview';
+  bin?: string;
+  example?: string;
+}
+
+export function validateCargoTargetName(value: unknown): string | null {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value) ? value : null;
+}
+
+export function parseRatatuiPreviewPreset(value: unknown): RatatuiPreviewPreset {
+  if (typeof value !== 'object' || value === null || !('kind' in value) || value.kind !== 'ratatui-preview') {
+    throw new Error('preset.kind must be ratatui-preview');
+  }
+  const bin = 'bin' in value ? value.bin : undefined;
+  const example = 'example' in value ? value.example : undefined;
+  if (bin !== undefined && example !== undefined) {
+    throw new Error('Ratatui preset accepts only one of bin and example');
+  }
+  const preset: RatatuiPreviewPreset = { kind: 'ratatui-preview' };
+  if (bin !== undefined) {
+    const name = validateCargoTargetName(bin);
+    if (!name) throw new Error('Invalid Ratatui preset bin name');
+    preset.bin = name;
+  }
+  if (example !== undefined) {
+    const name = validateCargoTargetName(example);
+    if (!name) throw new Error('Invalid Ratatui preset example name');
+    preset.example = name;
+  }
+  return preset;
+}
+
 export interface CreateTerminalMeta {
   projectId?: string | null;
   cwd: string;
   cols?: number;
   rows?: number;
   shell?: string | null;
+  preset?: RatatuiPreviewPreset;
+}
+
+export function buildTerminalSpawnCommand(meta: CreateTerminalMeta): {
+  command: string;
+  args: string[];
+  preset?: RatatuiPreviewPreset;
+} {
+  if (meta.preset === undefined) return { command: resolveShell(meta.shell), args: [] };
+  const preset = parseRatatuiPreviewPreset(meta.preset);
+  const args = ['run', '--quiet'];
+  if (preset.bin) args.push('--bin', preset.bin);
+  if (preset.example) args.push('--example', preset.example);
+  return { command: 'cargo', args, preset };
 }
 
 export function createTerminalService({
@@ -89,6 +136,7 @@ export function createTerminalService({
     projectId: session.projectId,
     cwd: session.cwd,
     shell: session.shell,
+    preset: session.preset ?? null,
     cols: session.cols,
     rows: session.rows,
     status: session.status,
@@ -177,14 +225,14 @@ export function createTerminalService({
   };
 
   const create = async (meta: CreateTerminalMeta) => {
+    const { command, args, preset } = buildTerminalSpawnCommand(meta);
     const pty = await loadNodePty();
     const now = Date.now();
     const id = randomUUID();
     const cols = clampDimension(meta.cols, DEFAULT_COLS);
     const rows = clampDimension(meta.rows, DEFAULT_ROWS);
-    const shell = resolveShell(meta.shell);
-    const child = pty.spawn(shell, [], {
-      name: 'xterm-color',
+    const child = pty.spawn(command, args, {
+      name: preset ? 'xterm-256color' : 'xterm-color',
       cols,
       rows,
       cwd: meta.cwd,
@@ -194,7 +242,8 @@ export function createTerminalService({
       id,
       projectId: typeof meta.projectId === 'string' && meta.projectId ? meta.projectId : null,
       cwd: meta.cwd,
-      shell,
+      shell: command,
+      preset,
       cols,
       rows,
       status: 'running' as 'running' | 'exited',
