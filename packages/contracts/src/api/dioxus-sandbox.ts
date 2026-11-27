@@ -41,7 +41,12 @@ export interface DioxusSandboxBuildRequest {
 export type DioxusSandboxBuildResponse =
   | {
       ok: true;
-      /** Same-origin preview URL; embeds the immutable `bundleId` when known. */
+      /**
+       * Origin-relative preview path; embeds the immutable `bundleId` when
+       * known. Clients must load it from the project's powered preview origin
+       * (`od-<hash>.localhost` on the daemon port): served from the normal
+       * daemon/web origin it carries `CSP: sandbox` and cannot run WASM.
+       */
       previewUrl: string;
       bundleId: string | null;
       durationMs: number;

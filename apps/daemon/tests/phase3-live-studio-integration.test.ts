@@ -238,10 +238,8 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     expect(await preview(app + 'wasm/app_bg.wasm')).toMatchObject({
       status: 200, headers: { 'content-type': 'application/wasm' }, bytes: wasm,
     });
-    daemon.server.once('upgrade', (_req, socket) => {
-      socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-    });
-    expect((await upgrade(url, new URL(url).host, '/unrelated-upgrade')).status).toBe(426);
+    // F6: the daemon answers any upgrade no route claims with a prompt 404.
+    expect((await upgrade(url, new URL(url).host, '/unrelated-upgrade')).status).toBe(404);
     expect((await upgrade(url, previewHost, '/api/projects/other/dev-preview/app/_dioxus')).status).toBe(403);
     const upgraded = await upgrade(url, previewHost, app + '_dioxus');
     client = upgraded.socket;

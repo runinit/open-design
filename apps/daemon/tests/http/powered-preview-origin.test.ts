@@ -51,6 +51,36 @@ describe('project powered preview origins', () => {
     }, port)).toBe('allow');
   });
 
+  it('permits path-scoped (F3) Dioxus navigations and sub-resources, pinned to the project host', () => {
+    const scoped = `/api/projects/project-a/dioxus-sandbox/preview/s-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bundle-1/index.html`;
+    // Cross-site iframe navigation from the app, then same-origin sub-resources.
+    expect(projectPoweredPreviewOriginDecision({
+      method: 'GET', path: scoped,
+      headers: { host, referer: 'http://127.0.0.1:3000/', 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'iframe' },
+    }, port)).toBe('allow');
+    expect(projectPoweredPreviewOriginDecision({
+      method: 'GET', path: scoped.replace('index.html', 'wasm/app_bg.wasm'),
+      headers: { host, referer: origin + scoped, 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'empty' },
+    }, port)).toBe('allow');
+    expect(projectPoweredPreviewOriginDecision({ method: 'POST', path: scoped, headers: { host, origin } }, port)).toBe('reject');
+    expect(projectPoweredPreviewOriginDecision({
+      method: 'GET', path: scoped.replace('project-a', 'project-b'), headers: { host, origin },
+    }, port)).toBe('reject');
+  });
+
+  it('permits path-scoped (F3) dev-preview GET and same-origin POST on the project host only', () => {
+    const scoped = `/api/projects/project-a/dev-preview/app/s-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/api/save`;
+    expect(projectPoweredPreviewOriginDecision({
+      method: 'POST', path: scoped, headers: { host, origin, 'sec-fetch-site': 'same-origin' },
+    }, port)).toBe('allow');
+    expect(projectPoweredPreviewOriginDecision({
+      method: 'POST', path: scoped, headers: { host, origin: 'https://foreign.example', 'sec-fetch-site': 'cross-site' },
+    }, port)).toBe('reject');
+    expect(projectPoweredPreviewOriginDecision({
+      method: 'GET', path: scoped, headers: { host: projectPoweredPreviewHostname('project-b') + ':' + port, origin },
+    }, port)).toBe('reject');
+  });
+
   it.each([
     { method: 'POST', path },
     { method: 'OPTIONS', path },

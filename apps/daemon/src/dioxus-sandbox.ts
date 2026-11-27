@@ -145,12 +145,22 @@ export function ensureDioxusSandbox(runtimeDataDir: string, options: DioxusSandb
 
 export type ValidateDioxusArtifactSourceResult = { ok: true } | { ok: false; message: string };
 
-/** Strip comments/strings so the safety scan only sees real code tokens. */
-function stripRustNoise(source: string): string {
+interface RustStringLiteral { start: number; end: number; value: string; raw: boolean }
+
+/**
+ * Strip comments/strings so the safety scan only sees real code tokens.
+ * Offsets are preserved (every stripped byte becomes a space) so positions in
+ * the returned code line up with the recorded string literals. Handles every
+ * rustc literal prefix (`b`, `c`, `r`, `br`, `cr` with any number of `#`) and
+ * nested block comments, so a crafted literal can never swallow real code.
+ */
+function scanRustSource(source: string): { code: string; strings: RustStringLiteral[] } {
   let out = '';
+  const strings: RustStringLiteral[] = [];
   let i = 0;
   const length = source.length;
   const pushSpaces = (count: number) => { out += ' '.repeat(count); };
+  const isIdent = (ch: string | undefined) => ch !== undefined && /[A-Za-z0-9_]/.test(ch);
   while (i < length) {
     const char = source[i]!;
     const next = i + 1 < length ? source[i + 1]! : '';
@@ -173,14 +183,34 @@ function stripRustNoise(source: string): string {
       i = j;
       continue;
     }
-    if (char === 'r' && (next === '"' || (next === '#' && /^r#+"/.test(source.slice(i, i + 8)))) && !/[A-Za-z0-9_]/.test(source[i - 1] ?? '')) {
-      const hashes = /^r(#+)?"/.exec(source.slice(i))?.[1] ?? '';
-      const terminator = `"${hashes}`;
-      const close = source.indexOf(terminator, i + 1 + hashes.length + 1);
-      const end = close === -1 ? length : close + terminator.length;
-      pushSpaces(end - i);
-      i = end;
-      continue;
+    if (!isIdent(source[i - 1])) {
+      // Raw strings: r"..", r#".."#, br"..", cr#".."#, ...
+      const raw = /^(?:b|c)?r(#*)"/.exec(source.slice(i, i + 260));
+      if (raw) {
+        const terminator = `"${raw[1]}`;
+        const bodyStart = i + raw[0].length;
+        const close = source.indexOf(terminator, bodyStart);
+        const end = close === -1 ? length : close + terminator.length;
+        strings.push({ start: i, end, value: source.slice(bodyStart, close === -1 ? length : close), raw: true });
+        pushSpaces(end - i);
+        i = end;
+        continue;
+      }
+      // Byte / C strings with escapes: b"..", c"..".
+      if ((char === 'b' || char === 'c') && next === '"') {
+        out += ' ';
+        i += 1;
+        continue; // fall into the `"` branch on the next iteration
+      }
+      // Byte char literal: b'x'.
+      if (char === 'b' && next === '\'') {
+        const literal = /^b'(?:\\(?:[nrt0'"\\]|x[0-9A-Fa-f]{2})|[^'\\\n])'/.exec(source.slice(i, i + 8));
+        if (literal) {
+          pushSpaces(literal[0].length);
+          i += literal[0].length;
+          continue;
+        }
+      }
     }
     if (char === '"') {
       let j = i + 1;
@@ -189,6 +219,8 @@ function stripRustNoise(source: string): string {
         else if (source[j] === '"') { j += 1; break; }
         else j += 1;
       }
+      if (j > length) j = length;
+      strings.push({ start: i, end: j, value: source.slice(i + 1, Math.max(i + 1, j - 1)), raw: false });
       pushSpaces(j - i);
       i = j;
       continue;
@@ -209,11 +241,47 @@ function stripRustNoise(source: string): string {
     out += char;
     i += 1;
   }
-  return out;
+  return { code: out, strings };
 }
 
-const UNSAFE_MACRO_PATTERN = /(?:^|[^A-Za-z0-9_:])(?:::\s*)?(?:(?:std|core)\s*::\s*)?(include_str|include_bytes|include|option_env|env)\s*!/;
-const UNSAFE_PATH_ATTR_PATTERN = /#\s*!?\s*\[\s*(?:cfg_attr\s*\([^\]]*?path\s*=|path\b)/s;
+/** Raw identifiers (`r#include_str`) name the same item; scan them as plain words. */
+function unrawIdentifiers(code: string): string {
+  return code.replace(/(^|[^A-Za-z0-9_])r#([A-Za-z_]\w*)/g, (_m, lead: string, ident: string) => `${lead}  ${ident}`);
+}
+
+/** Banned anywhere as a whole word: aliasing (`use std::include_str as inc`) or path-qualified invocation. */
+const FORBIDDEN_WORD_PATTERN = /(?<![A-Za-z0-9_])(include_str|include_bytes|include|option_env|macro_rules)(?![A-Za-z0-9_])/;
+/** `env` is a common word; ban it as a macro, as a path segment, and inside `use` items. */
+const FORBIDDEN_ENV_PATTERN = /(?<![A-Za-z0-9_])env\s*!|::\s*env(?![A-Za-z0-9_])/;
+const USE_ITEM_PATTERN = /(?<![A-Za-z0-9_])use(?![A-Za-z0-9_])[^;]*;?/g;
+const ENV_WORD_PATTERN = /(?<![A-Za-z0-9_])env(?![A-Za-z0-9_])/;
+/** Macro-generated invocations / attributes (`$m!`, `#[$meta]`). */
+const MACRO_METAVAR_PATTERN = /\$[A-Za-z_]\w*\s*!|#\s*!?\s*\[\s*\$/;
+const ATTRIBUTE_START_PATTERN = /#\s*!?\s*\[/g;
+const PATH_WORD_PATTERN = /(?<![A-Za-z0-9_])path(?![A-Za-z0-9_])/;
+const ASSET_MACRO_PATTERN = /(?<![A-Za-z0-9_])(asset|mg)\s*!\s*([({\[])/g;
+const SAFE_ASSET_PATH = /^\/?assets\/[A-Za-z0-9_\-][A-Za-z0-9_\-./]*$/;
+
+function matchingClose(code: string, openIndex: number): number {
+  const pairs: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+  const stack: string[] = [];
+  for (let j = openIndex; j < code.length; j += 1) {
+    const ch = code[j]!;
+    if (pairs[ch]) stack.push(pairs[ch]!);
+    else if (ch === stack[stack.length - 1]) {
+      stack.pop();
+      if (stack.length === 0) return j;
+    }
+  }
+  return code.length;
+}
+
+function isSafeAssetPath(value: string): boolean {
+  if (value.includes('\0') || value.includes('\\') || /^[A-Za-z]:/.test(value)) return false;
+  if (value.split('/').some((segment) => segment === '..' || segment === '.')) return false;
+  if (value.includes('..')) return false;
+  return SAFE_ASSET_PATH.test(value);
+}
 
 /**
  * Pre-stage safety gate (P1-4): reject compile-time host reads and file
@@ -226,19 +294,45 @@ export function validateDioxusArtifactSource(sourceRs: string): ValidateDioxusAr
   if (typeof sourceRs !== 'string' || !sourceRs.trim()) {
     return { ok: false, message: 'Dioxus artifact source must be a non-empty string' };
   }
-  const code = stripRustNoise(sourceRs);
-  const macro = UNSAFE_MACRO_PATTERN.exec(code)?.[1];
-  if (macro) {
+  const scanned = scanRustSource(sourceRs);
+  const code = unrawIdentifiers(scanned.code);
+  const word = FORBIDDEN_WORD_PATTERN.exec(code)?.[1];
+  if (word === 'macro_rules') {
+    return { ok: false, message: "Dioxus sandbox artifacts must not define macros with 'macro_rules!'" };
+  }
+  if (word) {
     return {
       ok: false,
-      message: `Dioxus sandbox artifacts must not use compile-time host macro '${macro}!'; inline the value instead`,
+      message: `Dioxus sandbox artifacts must not use compile-time host macro '${word}!'; inline the value instead`,
     };
   }
-  if (UNSAFE_PATH_ATTR_PATTERN.test(code)) {
+  const envInUse = [...code.matchAll(USE_ITEM_PATTERN)].some((m) => ENV_WORD_PATTERN.test(m[0]));
+  if (envInUse || FORBIDDEN_ENV_PATTERN.test(code)) {
     return {
       ok: false,
-      message: 'Dioxus sandbox artifacts must not use #[path] file-inclusion attributes',
+      message: "Dioxus sandbox artifacts must not use compile-time host macro 'env!'; inline the value instead",
     };
+  }
+  if (MACRO_METAVAR_PATTERN.test(code)) {
+    return { ok: false, message: 'Dioxus sandbox artifacts must not use macro-generated invocations or attributes' };
+  }
+  for (const match of code.matchAll(ATTRIBUTE_START_PATTERN)) {
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const body = code.slice(open + 1, matchingClose(code, open));
+    if (PATH_WORD_PATTERN.test(body)) {
+      return { ok: false, message: 'Dioxus sandbox artifacts must not use #[path] file-inclusion attributes' };
+    }
+  }
+  for (const match of code.matchAll(ASSET_MACRO_PATTERN)) {
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const close = matchingClose(code, open);
+    const literals = scanned.strings.filter((s) => s.start > open && s.start < close);
+    if (literals.length === 0 || literals.some((s) => !isSafeAssetPath(s.value))) {
+      return {
+        ok: false,
+        message: 'Dioxus sandbox asset paths must be literal paths under /assets/ without traversal',
+      };
+    }
   }
   return { ok: true };
 }

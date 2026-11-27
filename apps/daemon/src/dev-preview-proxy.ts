@@ -18,6 +18,8 @@ import { load } from 'cheerio';
 
 const LOOPBACK = '127.0.0.1';
 const DEFAULT_IDLE_MS = 600_000;
+/** Hard cap: even an open-but-idle WebSocket cannot pin Cargo forever. */
+const DEFAULT_MAX_SESSION_LIFETIME_MS = 4 * 60 * 60_000;
 const DEFAULT_GRACE_MS = 3_000;
 const KILL_GRACE_MS = 1_000;
 const UPSTREAM_TIMEOUT_MS = 30_000;
@@ -139,6 +141,10 @@ export interface DevPreviewProxyServiceOptions {
   /** Override the no-progress timeout, not the hard readiness limit. */
   readinessTimeoutMs?: number;
   shutdownGraceMs?: number;
+  /** Hard wall-clock cap per session, regardless of activity (default 4 hours). */
+  maxSessionLifetimeMs?: number;
+  /** Test seam for the OS process-identity probe (`ps` on POSIX). */
+  readProcessIdentitiesFn?: typeof readProcessIdentities;
 }
 
 export interface DevPreviewProxyTarget {
@@ -164,6 +170,7 @@ type Session = {
   readinessTimer?: NodeJS.Timeout;
   hardReadinessTimer?: NodeJS.Timeout;
   idleTimer?: NodeJS.Timeout;
+  lifetimeTimer?: NodeJS.Timeout;
   termination?: Promise<void>;
   reloadPort?: number;
   activeWebSockets: number;
@@ -232,9 +239,20 @@ function processRecordDirectory(runtimeDataDir: string): string {
 
 async function recordDevPreviewProcess(
   runtimeDataDir: string, pid: number, spawnedAtMs: number, spawnReturnedAtMs: number,
+  readIdentities: typeof readProcessIdentities = readProcessIdentities,
 ): Promise<string | undefined> {
   const pgid = process.platform === 'win32' ? null : pid;
-  const identity = (await readProcessIdentities([pid])).get(pid);
+  let identities: Awaited<ReturnType<typeof readProcessIdentities>>;
+  try {
+    identities = await readIdentities([pid]);
+  } catch (error) {
+    // Slim containers may lack `ps`. Like the Dioxus sandbox, run without a
+    // crash-recovery record instead of refusing to start the preview; the
+    // live session still terminates its own process group normally.
+    console.warn('[dev-preview] process identity unavailable; skipping crash-recovery record', error);
+    return undefined;
+  }
+  const identity = identities.get(pid);
   if (!identity && !isProcessAlive(pid) && !isProcessGroupAlive(pgid)) return;
   if (!identity || identity.startedAtMs === null || identity.processGroupId !== pgid || identity.ppid !== process.pid
     || identity.startedAtMs < spawnedAtMs - identity.startedAtResolutionMs - SPAWN_CLOCK_TOLERANCE_MS
@@ -323,6 +341,8 @@ export function createDevPreviewProxyService({
   readinessTimeoutMs,
   shutdownGraceMs = DEFAULT_GRACE_MS,
   runtimeDataDir,
+  maxSessionLifetimeMs = DEFAULT_MAX_SESSION_LIFETIME_MS,
+  readProcessIdentitiesFn = readProcessIdentities,
 }: DevPreviewProxyServiceOptions = {}): DevPreviewProxyService {
   const sessions = new Map<string, Session>();
   const operations = new Map<string, Promise<unknown>>();
@@ -356,6 +376,7 @@ export function createDevPreviewProxyService({
     delete session.readinessTimer;
     clearTimeout(session.hardReadinessTimer);
     clearTimeout(session.idleTimer);
+    clearTimeout(session.lifetimeTimer);
     session.controller.abort();
     // Deferring signal delivery lets even a synchronous mock exit callback see the same termination.
     const work = Promise.resolve().then(async () => {
@@ -472,7 +493,9 @@ export function createDevPreviewProxyService({
         fail(error.message);
       });
       if (runtimeDataDir !== undefined && child.pid) {
-        session.processRecord = recordDevPreviewProcess(runtimeDataDir, child.pid, spawnedAtMs, spawnReturnedAtMs);
+        session.processRecord = recordDevPreviewProcess(
+          runtimeDataDir, child.pid, spawnedAtMs, spawnReturnedAtMs, readProcessIdentitiesFn,
+        );
         try {
           await session.processRecord;
         } catch (error) {
@@ -481,6 +504,12 @@ export function createDevPreviewProxyService({
         }
       }
       if (session.controller.signal.aborted) return snapshot(session);
+      if (Number.isFinite(maxSessionLifetimeMs) && maxSessionLifetimeMs > 0) {
+        session.lifetimeTimer = setTimeout(() => {
+          void terminate(session, shutdownGraceMs, 'Dev preview session reached its maximum lifetime; start it again')
+            .catch(() => {});
+        }, Math.min(maxSessionLifetimeMs, 2_147_483_647)).unref();
+      }
       session.readinessTimer = setTimeout(() => fail('Dev preview server did not become ready (no compiler progress)'),
         readinessTimeoutMs ?? READY_STALL_MS[selected]).unref();
       session.hardReadinessTimer = setTimeout(() => fail('Dev preview server did not become ready (time limit)'),
@@ -554,10 +583,15 @@ const INLINE_DEV_PATH = /^\/(?:assets\/|wasm\/|pkg\/|_dioxus(?=$|[/?#])|_trunk\/
 const APP_API_PATH = /^\/api\/(?!projects(?:[/?#]|$))/i;
 
 export function rewriteProxiedDevPreviewHtml(
-  html: string, proxyBasePath: string, options: { injectBridgeScript?: string } = {},
+  html: string, proxyBasePath: string, options: { injectBridgeScript?: string; mountedBasePath?: string } = {},
 ): string {
   const prefix = proxyBasePath.replace(/\/$/, '');
-  const rebase = (url: string) => /^\/(?![/\\])/.test(url) && !/^\/api\/projects(?:[/?#]|$)/i.test(url)
+  // A scoped document is served under `<mount>/s-<token>/`, but the dev server
+  // emits URLs under its own mount; move those under the scoped prefix too.
+  const mounted = options.mountedBasePath && options.mountedBasePath !== prefix + '/' ? options.mountedBasePath : undefined;
+  const isMounted = (url: string) => mounted !== undefined && url.startsWith(mounted) && !url.startsWith(prefix + '/');
+  const rebase = (url: string) => isMounted(url) ? prefix + '/' + url.slice(mounted!.length)
+    : /^\/(?![/\\])/.test(url) && !/^\/api\/projects(?:[/?#]|$)/i.test(url)
     && url !== prefix && !url.startsWith(prefix + '/') ? prefix + url : url;
   const rebaseCss = (css: string) => css.replace(
     /\burl\(\s*(?:(["'])(\/[^"']*)\1|(\/[^\s)]+))\s*\)/gi,
@@ -609,7 +643,7 @@ export function rewriteProxiedDevPreviewHtml(
       /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|`(?:\\[\s\S]|[^`\\])*`|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')/g,
       (match, literal: string | undefined) => {
         const url = literal?.slice(1, -1);
-        return literal && url && (INLINE_DEV_PATH.test(url) || APP_API_PATH.test(url))
+        return literal && url && (INLINE_DEV_PATH.test(url) || APP_API_PATH.test(url) || isMounted(url))
           ? literal[0] + rebase(url) + literal[0] : match;
       },
     ));
@@ -632,13 +666,13 @@ export function rewriteProxiedDevPreviewHtml(
 const HMR_PATHS = ['/_dioxus', '/_dioxus/build_status', '/_trunk/ws', '/.well-known/trunk/ws', '/live_reload'];
 
 /** Dioxus constructs /_dioxus in WASM, and Leptos builds its socket URL using a separate port. */
-function injectHmrAdapter(html: string, session: DevPreviewProxyTarget): string {
+function injectHmrAdapter(html: string, session: DevPreviewProxyTarget, base: string): string {
   const $ = load(html, { sourceCodeLocationInfo: true });
   const head = $('head').get(0)?.sourceCodeLocation?.startTag?.endOffset;
   const root = $('html').get(0)?.sourceCodeLocation?.startTag?.endOffset;
   const offset = head ?? root ?? (/^\s*<!doctype[^>]*>/i.exec(html)?.[0].length ?? 0);
   const args = JSON.stringify({
-    base: session.proxyBasePath, paths: HMR_PATHS, leptos: session.template === 'leptos',
+    base, paths: HMR_PATHS, leptos: session.template === 'leptos',
   }).replace(/</g, '\\u003c');
   const script = [
     '<script data-od-dev-preview-hmr>(() => {',
@@ -723,9 +757,18 @@ function validUpstreamPath(upstreamPath: string): boolean {
 
 export interface ProxyDevPreviewHttpOptions {
   applyPreviewBridge?: (html: string, mime: string) => string | Buffer;
-  onHtmlResponse?: () => void;
-  parsedBody?: Buffer;
+  /**
+   * The browser-visible mount, e.g. `<proxyBasePath>s-<token>/` for a
+   * path-scoped team preview. HTML, JS, and redirects are rebased onto it so
+   * sub-resources keep the scope segment. Defaults to `proxyBasePath`.
+   */
+  publicBasePath?: string;
+  /** Bound for streamed POST bodies (bytes). */
+  maxRequestBodyBytes?: number;
 }
+
+export const DEV_PREVIEW_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_SCRIPT_REWRITE_BYTES = 8 * 1024 * 1024;
 
 function mountedUpstreamPath(session: DevPreviewProxyTarget, upstreamPath: string): string {
   return session.template === 'dx' || session.template === 'trunk'
@@ -746,14 +789,17 @@ export function proxyHttpRequest(
     return;
   }
   setDevPreviewIsolationHeaders(res);
+  const maxBodyBytes = options.maxRequestBodyBytes ?? DEV_PREVIEW_MAX_REQUEST_BODY_BYTES;
+  if (req.method === 'POST' && Number(req.headers['content-length']) > maxBodyBytes) {
+    res.writeHead(413, { Connection: 'close' }).end();
+    return;
+  }
   session.touch();
+  const publicBasePath = options.publicBasePath ?? session.proxyBasePath;
+  const scoped = publicBasePath !== session.proxyBasePath;
   const headers = pickHeaders(req.headers, HTTP_HEADERS_IN);
   headers['accept-encoding'] = 'identity';
   if (req.method !== 'POST') delete headers['content-length'];
-  if (options.parsedBody) {
-    headers['content-length'] = String(options.parsedBody.length);
-    delete headers['content-encoding']; // Express already decompressed the parsed JSON.
-  }
   const port = checkPort(session.upstreamPort);
   const localOrigin = 'http://' + LOOPBACK + ':' + port;
   const mountedPath = mountedUpstreamPath(session, upstreamPath);
@@ -766,8 +812,9 @@ export function proxyHttpRequest(
       try {
         const destination = new URL(response.headers.location, localOrigin + mountedPath);
         if (destination.origin !== localOrigin) throw new Error('Off-origin dev preview redirect');
-        const pathname = destination.pathname.startsWith(session.proxyBasePath) ? destination.pathname
-          : session.proxyBasePath + destination.pathname.slice(1);
+        const pathname = destination.pathname.startsWith(session.proxyBasePath)
+          ? publicBasePath + destination.pathname.slice(session.proxyBasePath.length)
+          : publicBasePath + destination.pathname.slice(1);
         outgoing.location = pathname + destination.search + destination.hash;
       } catch {
         fail();
@@ -780,14 +827,18 @@ export function proxyHttpRequest(
     const mime = outgoing['content-type'] ?? 'application/octet-stream';
     outgoing['content-type'] = mime;
     const isHtml = /^text\/html(?:\s*;|\s*$)/i.test(mime);
-    if (req.method === 'HEAD' && isHtml) delete outgoing['content-length'];
-    if (req.method === 'HEAD' || status === 204 || status === 304 || !isHtml) {
+    // A scoped document's scripts may name the dev server's absolute mount;
+    // rebase those onto the scope segment as well.
+    const isScript = scoped && /^(?:text|application)\/(?:javascript|ecmascript)(?:\s*;|\s*$)/i.test(mime);
+    if (req.method === 'HEAD' && (isHtml || isScript)) delete outgoing['content-length'];
+    if (req.method === 'HEAD' || status === 204 || status === 304 || (!isHtml && !isScript)) {
       res.writeHead(status, outgoing);
       response.pipe(res);
       return;
     }
+    const limit = isHtml ? MAX_HTML_BYTES : MAX_SCRIPT_REWRITE_BYTES;
     if (status === 206 || (outgoing['content-encoding'] && outgoing['content-encoding'] !== 'identity')
-      || Number(outgoing['content-length']) > MAX_HTML_BYTES) {
+      || Number(outgoing['content-length']) > limit) {
       fail();
       return;
     }
@@ -795,20 +846,26 @@ export function proxyHttpRequest(
     let bytes = 0;
     response.on('data', (chunk: Buffer) => {
       bytes += chunk.length;
-      if (bytes > MAX_HTML_BYTES) fail();
+      if (bytes > limit) fail();
       else chunks.push(chunk);
     });
     response.on('end', () => {
       if (res.destroyed || res.writableEnded) return;
       try {
-        const html = injectHmrAdapter(rewriteProxiedDevPreviewHtml(
-          Buffer.concat(chunks, bytes).toString('utf8'), session.proxyBasePath,
-        ), session);
+        const text = Buffer.concat(chunks, bytes).toString('utf8');
+        if (!isHtml) {
+          const script = text.split(session.proxyBasePath).join(publicBasePath);
+          outgoing['content-length'] = String(Buffer.byteLength(script));
+          res.writeHead(status, outgoing).end(script);
+          return;
+        }
+        const html = injectHmrAdapter(rewriteProxiedDevPreviewHtml(text, publicBasePath, {
+          mountedBasePath: session.proxyBasePath,
+        }), session, publicBasePath);
         const body = options.applyPreviewBridge?.(html, mime) ?? html;
         outgoing['content-type'] = 'text/html; charset=utf-8';
         outgoing['content-length'] = String(Buffer.byteLength(body));
         delete outgoing['content-encoding'];
-        if (status >= 200 && status < 300) options.onHtmlResponse?.();
         res.writeHead(status, outgoing).end(body);
       } catch {
         fail();
@@ -824,9 +881,19 @@ export function proxyHttpRequest(
   upstream.on('error', fail);
   upstream.setTimeout(UPSTREAM_TIMEOUT_MS, fail);
   res.on('close', () => upstream.destroy());
-  if (options.parsedBody) upstream.end(options.parsedBody);
-  else if (req.method === 'POST') req.pipe(upstream);
-  else upstream.end();
+  if (req.method === 'POST') {
+    // Forward the request body byte-for-byte (no JSON re-encoding), bounded.
+    let received = 0;
+    req.on('data', (chunk: Buffer) => {
+      received += chunk.length;
+      if (received > maxBodyBytes) {
+        req.unpipe(upstream);
+        upstream.destroy();
+        if (!res.headersSent && !res.writableEnded) res.writeHead(413, { Connection: 'close' }).end();
+      }
+    });
+    req.pipe(upstream);
+  } else upstream.end();
 }
 
 export function proxyWebSocketUpgrade(

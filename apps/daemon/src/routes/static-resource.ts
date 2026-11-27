@@ -68,6 +68,22 @@ import {
 import type { RouteDeps } from '../server-context.js';
 import { findRealElementRange, HTML_TAG_PATTERNS } from '@open-design/contracts/runtime/html-injection-points';
 
+
+/**
+ * Loopback ports a Rust UI registry import may never fetch: the daemon's own
+ * API port and the web runtime's port (`OD_WEB_PORT`), whose `/api` proxies
+ * straight to the daemon.
+ */
+export function rustUiForbiddenLoopbackPorts(
+  daemonPort: number | null | undefined, webPortEnv: string | undefined = process.env.OD_WEB_PORT,
+): number[] {
+  const ports: number[] = [];
+  if (typeof daemonPort === 'number' && Number.isInteger(daemonPort) && daemonPort > 0) ports.push(daemonPort);
+  const webPort = webPortEnv !== undefined && /^\d{1,5}$/.test(webPortEnv.trim()) ? Number(webPortEnv.trim()) : NaN;
+  if (Number.isInteger(webPort) && webPort > 0 && webPort <= 65_535) ports.push(webPort);
+  return ports;
+}
+
 export interface RegisterAtomRoutesDeps {
   db: Database.Database;
   resources: { FIRST_PARTY_ATOMS: Array<{ id: string; taskKinds: string[]; [key: string]: unknown }> };
@@ -1418,7 +1434,7 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
           ...(importMode ? { importMode } : {}),
           ...(craftApplies ? { craftApplies } : {}),
           reservedIds: reservedDesignSystemDirIds(before),
-          ...(isRustUi ? { forbiddenLoopbackPort: resolvedPortRef.current } : {}),
+          ...(isRustUi ? { forbiddenLoopbackPorts: rustUiForbiddenLoopbackPorts(resolvedPortRef.current) } : {}),
         },
       );
       await claimImportedDesignSystem(result.id, workspaceContext);

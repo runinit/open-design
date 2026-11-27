@@ -16,7 +16,9 @@ import { importRustUiDesignSystemProject, parseRustUiReference } from '../src/de
 import type { RustUiFetch } from '../src/design-systems/rustui-import.js';
 import { createValidatingLookup, registryAddressesAllowed } from '../src/design-systems/rustui-import.js';
 import { isLocalSameOrigin } from '../src/origin-validation.js';
-import { registerStaticResourceRoutes, type RegisterStaticResourceRoutesDeps } from '../src/routes/static-resource.js';
+import {
+  registerStaticResourceRoutes, rustUiForbiddenLoopbackPorts, type RegisterStaticResourceRoutesDeps,
+} from '../src/routes/static-resource.js';
 
 const REGISTRY = 'https://registry.example/components/';
 const ITEM = REGISTRY + 'button.json';
@@ -236,6 +238,20 @@ describe('Rust UI design-system import', () => {
       fetchImpl,
     })).rejects.toThrow();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses loopback fetches aimed at either the daemon port or the web runtime port (F7)', async () => {
+    const fetchImpl = registry({});
+    for (const port of [9, 17573]) {
+      await expect(importRustUiDesignSystemProject(`http://127.0.0.1:${port}/button.json`, root, output, {
+        fetchImpl, forbiddenLoopbackPorts: rustUiForbiddenLoopbackPorts(9, '17573'),
+      })).rejects.toMatchObject({ ...BAD_REQUEST, message: expect.stringContaining('daemon loopback port') });
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(rustUiForbiddenLoopbackPorts(9, undefined)).toEqual([9]);
+    expect(rustUiForbiddenLoopbackPorts(9, 'not-a-port')).toEqual([9]);
+    expect(rustUiForbiddenLoopbackPorts(null, '70000')).toEqual([]);
+    expect(rustUiForbiddenLoopbackPorts(9, ' 3000 ')).toEqual([9, 3000]);
   });
 
   it.each([

@@ -1,5 +1,4 @@
 import { constants } from 'node:fs';
-import { randomUUID, createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Express, Response } from 'express';
@@ -17,6 +16,10 @@ import {
 } from '../dioxus-sandbox.js';
 import { sendApiError } from '../http/api-errors.js';
 import { requireLocalDaemonRequest } from '../http/local-daemon-request.js';
+import {
+  clearPreviewPathScopesForTests, hasExplicitWorkspaceHeaders, mintPreviewPathScope, parsePreviewPathScopeSegment,
+  resolvePreviewPathScope, withPreviewPathScopeHeaders,
+} from '../http/preview-path-scope.js';
 import type { PathDeps, RouteDeps } from '../server-context.js';
 import { rewriteWasmBundleAssetUrlsForPreview } from '../wasm-preview.js';
 
@@ -68,90 +71,22 @@ async function readRustSource(filePath: string): Promise<string> {
   }
 }
 
-/**
- * Team-workspace sub-resource scope (P2-4). `iframe`/`<script>`/WASM
- * sub-requests cannot attach Workspace headers, and query strings do not
- * propagate to them. After an authorized navigation carries
- * `workspaceId`/`workspaceMemberId`, mint an opaque short-lived in-memory
- * scope token and set it as an `HttpOnly; SameSite=Lax` cookie scoped to
- * this project's preview path. Later asset requests presenting the token
- * have the verified-at-mint identity injected for the read gate, which
- * re-verifies membership fresh on every request. Tokens are random and
- * carry no workspace meaning on their own; the stored identities were
- * verified by `authorizeProjectRequest` at mint time.
- */
-interface DioxusPreviewScope {
-  projectId: string;
-  workspaceId: string;
-  workspaceMemberId: string;
-  expiresAt: number;
-}
-
-const PREVIEW_SCOPE_TTL_MS = 10 * 60 * 1000;
-const PREVIEW_SCOPE_MAX_ENTRIES = 1000;
-const previewScopes = new Map<string, DioxusPreviewScope>();
-
-function previewScopeCookieName(projectId: string): string {
-  return `od_dx_scope_${createHash('sha256').update(projectId).digest('hex').slice(0, 16)}`;
-}
-
-function previewScopePath(projectId: string): string {
-  return `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox/preview/`;
-}
-
-function prunePreviewScopes(now: number): void {
-  if (previewScopes.size <= PREVIEW_SCOPE_MAX_ENTRIES) {
-    for (const [token, scope] of previewScopes) {
-      if (scope.expiresAt < now) previewScopes.delete(token);
-    }
-    return;
-  }
-  const entries = [...previewScopes.entries()].sort((a, b) => a[1].expiresAt - b[1].expiresAt);
-  for (const [token] of entries.slice(0, previewScopes.size - PREVIEW_SCOPE_MAX_ENTRIES)) previewScopes.delete(token);
-}
-
-function parseRequestCookies(req: { headers?: { cookie?: string } }): Map<string, string> {
-  const cookies = new Map<string, string>();
-  for (const part of (req.headers?.cookie ?? '').split(';')) {
-    const index = part.indexOf('=');
-    if (index === -1) continue;
-    const name = part.slice(0, index).trim();
-    if (!name) continue;
-    try {
-      cookies.set(name, decodeURIComponent(part.slice(index + 1).trim()));
-    } catch {
-      cookies.set(name, part.slice(index + 1).trim());
-    }
-  }
-  return cookies;
-}
-
-function previewScopeForRequest(req: any, projectId: string): DioxusPreviewScope | null {
-  const token = parseRequestCookies(req).get(previewScopeCookieName(projectId));
-  if (!token) return null;
-  const scope = previewScopes.get(token);
-  if (!scope || scope.projectId !== projectId || scope.expiresAt < Date.now()) {
-    if (scope) previewScopes.delete(token);
-    return null;
-  }
-  return scope;
-}
-
 /** Test seam: drop all minted preview scopes. */
 export function clearDioxusSandboxPreviewScopesForTests(): void {
-  previewScopes.clear();
+  clearPreviewPathScopesForTests();
 }
 
-/** Present a scoped identity to the read gate when only the cookie carries it. */
-function withPreviewScopeHeaders(req: any, scope: DioxusPreviewScope): any {
-  const scoped = Object.create(req);
-  scoped.get = (name: string) => {
-    const normalized = name.toLowerCase();
-    if (normalized === 'x-od-workspace-id') return scope.workspaceId;
-    if (normalized === 'x-od-workspace-member-id') return scope.workspaceMemberId;
-    return req.get(name);
-  };
-  return scoped;
+const PRIVATE_NAVIGATION_PARAMS = new Set(['workspaceId', 'workspaceMemberId']);
+
+/** Drop only the identity parameters, keeping every other part byte-for-byte. */
+function publicQuery(originalUrl: string): string {
+  const index = originalUrl.indexOf('?');
+  if (index === -1) return '';
+  const rest = originalUrl.slice(index + 1).split('&').filter((part) => {
+    const key = part ? new URLSearchParams(part).keys().next().value : undefined;
+    return key !== undefined && !PRIVATE_NAVIGATION_PARAMS.has(key);
+  }).join('&');
+  return rest ? '?' + rest : '';
 }
 
 function setPoweredPreviewHeaders(res: Response): void {
@@ -262,9 +197,19 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
 
   // P2-6/P3-3: the first path segment may pin an immutable bundle
   // (`/preview/<bundleId>/...`); without it the request resolves to latest.
+  // F3: an optional leading `/s-<token>/` segment carries a team-workspace
+  // scope so cross-site iframe sub-resources need no cookies or headers.
   app.get(/^\/api\/projects\/([^/]+)\/dioxus-sandbox\/preview\/(.+)$/u, async (req, res, next) => {
     const projectId = req.params[0] ?? '';
-    const rawAsset = req.params[1] ?? '';
+    let rawAsset = req.params[1] ?? '';
+    let scopeSegment: string | undefined;
+    let scopeToken: string | null = null;
+    if (rawAsset.startsWith('s-')) {
+      scopeSegment = rawAsset.split('/')[0]!;
+      scopeToken = parsePreviewPathScopeSegment(scopeSegment);
+      if (!scopeToken) return sendApiError(res, 403, 'FORBIDDEN', 'Dioxus preview scope is invalid or expired');
+      rawAsset = rawAsset.slice(scopeSegment.length + 1);
+    }
     let bundleId: string | undefined;
     let asset = rawAsset;
     const firstSegment = rawAsset.split('/')[0];
@@ -273,34 +218,31 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
       asset = rawAsset.slice(firstSegment.length + 1);
     }
     if (!getProject(deps.db, projectId)) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
-    // P2-4: sub-resource fetches (scripts, WASM, styles) carry neither
-    // Workspace headers nor the navigation query, so honor a previously
-    // minted preview scope cookie for the read gate.
-    const scope = previewScopeForRequest(req, projectId);
-    const readRequest = scope && typeof req.query?.workspaceId !== 'string' ? withPreviewScopeHeaders(req, scope) : req;
-    if (!await authorizeProjectRequest(readRequest, res, projectId, { mode: 'read', allowNavigationQuery: true })) return;
-    // The navigation that carried the workspace identity mints the scope
-    // for this project's later sub-resource loads.
     const navigationWorkspaceId = typeof req.query?.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
     const navigationMemberId = typeof req.query?.workspaceMemberId === 'string' ? req.query.workspaceMemberId.trim() : '';
-    if (navigationWorkspaceId && navigationMemberId) {
-      const token = randomUUID().replace(/-/g, '');
-      previewScopes.set(token, {
-        projectId,
-        workspaceId: navigationWorkspaceId,
-        workspaceMemberId: navigationMemberId,
-        expiresAt: Date.now() + PREVIEW_SCOPE_TTL_MS,
-      });
-      prunePreviewScopes(Date.now());
-      res.cookie(previewScopeCookieName(projectId), token, {
-        httpOnly: true,
-        sameSite: 'lax',
-        maxAge: PREVIEW_SCOPE_TTL_MS,
-        path: previewScopePath(projectId),
-      });
+    const navigationScoped = Boolean(navigationWorkspaceId || navigationMemberId);
+    // F4: explicit Workspace headers always take precedence over a path scope.
+    const explicitHeaders = hasExplicitWorkspaceHeaders(req.headers);
+    let readRequest: typeof req = req;
+    if (scopeSegment && !explicitHeaders) {
+      const scope = resolvePreviewPathScope('dioxus-sandbox', projectId, scopeToken);
+      if (!scope) return sendApiError(res, 403, 'FORBIDDEN', 'Dioxus preview scope is invalid or expired');
+      if (!navigationScoped) readRequest = withPreviewPathScopeHeaders(req, scope);
     }
+    if (!await authorizeProjectRequest(readRequest, res, projectId, { mode: 'read', allowNavigationQuery: true })) return;
     if (!isRelativeFile(asset) || asset.split('/').some((segment) => segment.startsWith('.'))) {
       return sendApiError(res, 400, 'BAD_REQUEST', 'invalid preview asset path');
+    }
+    // The authorized navigation that carried the workspace identity mints a
+    // path scope and moves the document under it; its relative script, WASM
+    // and style loads then inherit `/s-<token>/`.
+    if (!scopeSegment && !explicitHeaders && navigationWorkspaceId && navigationMemberId) {
+      const segment = mintPreviewPathScope({
+        kind: 'dioxus-sandbox', projectId, workspaceId: navigationWorkspaceId, workspaceMemberId: navigationMemberId,
+      });
+      res.set('Cache-Control', 'no-store');
+      return res.redirect(307, `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox/preview/${segment}/`
+        + `${rawAsset.split('/').map(encodeURIComponent).join('/')}${publicQuery(req.originalUrl)}`);
     }
     const bundle = await getDioxusSandboxPreviewDir(runtimeDataDir, projectId, bundleId);
     if (!bundle) {

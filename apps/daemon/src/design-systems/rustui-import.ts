@@ -41,6 +41,12 @@ export type RustUiDesignSystemImportOptions = Pick<
    * loopback imports cannot read the daemon's own GET API.
    */
   forbiddenLoopbackPort?: number;
+  /**
+   * Every loopback port a registry fetch may not target: the daemon API and
+   * the web runtime that proxies `/api` to it (`OD_WEB_PORT`). Combined with
+   * `forbiddenLoopbackPort`.
+   */
+  forbiddenLoopbackPorts?: Iterable<number>;
 };
 
 type RegistryDocument = Record<string, unknown>;
@@ -96,7 +102,10 @@ export async function importRustUiDesignSystemProject(
   const directUrl = parsed.kind === 'url' ? new URL(parsed.url) : undefined;
   const fetchText = withFetchBudget(options.fetchImpl ?? defaultFetch,
     directUrl && isLoopbackHost(directUrl.hostname) ? directUrl.origin : undefined,
-    options.forbiddenLoopbackPort);
+    new Set([
+      ...(options.forbiddenLoopbackPort === undefined ? [] : [options.forbiddenLoopbackPort]),
+      ...(options.forbiddenLoopbackPorts ?? []),
+    ]));
   const kit = await resolveKit(parsed, fetchText);
   const now = options.now ?? new Date();
   const displayName = cleanText(kit.item.title) ?? kit.itemName.replace(/[-_]+/g, ' ');
@@ -351,7 +360,7 @@ function isSegment(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z0-9_][a-z0-9_.-]{0,127}$/i.test(value) && !value.endsWith('.');
 }
 
-function withFetchBudget(fetchImpl: RustUiFetch, loopbackOrigin?: string, forbiddenLoopbackPort?: number): FetchText {
+function withFetchBudget(fetchImpl: RustUiFetch, loopbackOrigin: string | undefined, forbiddenLoopbackPorts: ReadonlySet<number>): FetchText {
   const deadline = performance.now() + OVERALL_TIMEOUT_MS;
   let requests = 0;
   return async (url, limit, allowMissing) => {
@@ -360,7 +369,7 @@ function withFetchBudget(fetchImpl: RustUiFetch, loopbackOrigin?: string, forbid
       throw badRequest('a registry may not fetch a different loopback origin');
     }
     const port = safeUrl.port ? Number(safeUrl.port) : safeUrl.protocol === 'https:' ? 443 : 80;
-    if (port === forbiddenLoopbackPort && isLoopbackHost(safeUrl.hostname)) {
+    if (forbiddenLoopbackPorts.has(port) && isLoopbackHost(safeUrl.hostname)) {
       throw badRequest('a registry may not fetch the daemon loopback port');
     }
     const remaining = deadline - performance.now();

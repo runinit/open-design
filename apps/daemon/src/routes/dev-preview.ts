@@ -1,66 +1,71 @@
-import { randomBytes } from 'node:crypto';
 import { ServerResponse, STATUS_CODES, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { Express, Request, RequestHandler, Response } from 'express';
+import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
 import { requestWithWorkspaceNavigationScope, workspaceResourceContextFromRequest } from '../collab/workspace-resource-mutation.js';
 import {
   isDevPreviewTemplate, proxyHttpRequest, proxyWebSocketUpgrade, setDevPreviewIsolationHeaders,
-  type DevPreviewProxyService, type DevPreviewProxyTarget,
+  type DevPreviewProxyService,
 } from '../dev-preview-proxy.js';
 import { sendApiError } from '../http/api-errors.js';
 import { requireLocalDaemonRequest } from '../http/local-daemon-request.js';
 import { projectPoweredPreviewOriginDecision } from '../http/powered-preview-origin.js';
+import {
+  hasExplicitWorkspaceHeaders, mintPreviewPathScope, parsePreviewPathScopeSegment, resolvePreviewPathScope,
+  withPreviewPathScopeHeaders,
+} from '../http/preview-path-scope.js';
 
 const ROOT = '/api/projects/:id/dev-preview';
 const APP = /^\/api\/projects\/([^/]+)\/dev-preview\/app(\/.*)?$/u;
 const PRIVATE_QUERY_PARAMS = new Set(['workspaceId', 'workspaceMemberId', 'odPreviewBridge', 'odMotionPreview']);
+const WORKSPACE_QUERY_PARAMS = new Set(['workspaceId', 'workspaceMemberId']);
 const NAVIGATION_READ = { mode: 'read', allowNavigationQuery: true } as const;
-const SCOPE_COOKIE = 'odDevPreviewScope';
-const SCOPE_TTL_SECONDS = 300;
-const MAX_SESSION_SCOPES = 64;
-type Scope = { workspaceId: string; workspaceMemberId: string; expiresAt: number };
-// The same signal identifies this exact running session in both HTTP and WS.
-const sessionScopes = new WeakMap<AbortSignal, Map<string, Scope>>();
-const WORKSPACE_ID = 'x-od-workspace-id';
-const MEMBER_ID = 'x-od-workspace-member-id';
 
-function withPreviewScope<T extends { get(name: string): string | undefined; headers: IncomingMessage['headers'] }>(
-  req: T, query: string, session: DevPreviewProxyTarget | null,
-): T {
-  if (!session || req.headers[WORKSPACE_ID] !== undefined || req.headers[MEMBER_ID] !== undefined) return req;
-  const params = new URLSearchParams(query);
-  if (params.has('workspaceId') || params.has('workspaceMemberId')) return req;
-  const cookies = (req.headers.cookie ?? '').split(';').map((cookie) => cookie.trim())
-    .filter((cookie) => cookie.startsWith(SCOPE_COOKIE + '='));
-  if (cookies.length !== 1) return req;
-  const scope = sessionScopes.get(session.signal)?.get(cookies[0]!.slice(SCOPE_COOKIE.length + 1));
-  if (!scope || scope.expiresAt <= Date.now()) return req;
-  // Recheck the normal project read gate (revocation, deletion, etc.), using
-  // only the workspace pair authorized when this session minted the cookie.
-  return Object.assign(Object.create(req) as T, {
-    get(name: string) {
-      if (name.toLowerCase() === WORKSPACE_ID) return scope.workspaceId;
-      if (name.toLowerCase() === MEMBER_ID) return scope.workspaceMemberId;
-      return req.get(name);
-    },
-  });
+/**
+ * F5: proxied app requests must reach the dev server byte-for-byte, so the
+ * daemon-wide JSON parser must not consume them. Wrap a body parser so it
+ * skips `/api/projects/:id/dev-preview/app/...`.
+ */
+export function skipDevPreviewAppBodies(parser: RequestHandler): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (APP.test(req.path)) return next();
+    return parser(req, res, next);
+  };
 }
 
-function setPreviewScopeCookie(req: Request, res: Response, session: DevPreviewProxyTarget) {
-  const scoped = requestWithWorkspaceNavigationScope(req);
-  const context = scoped === 'conflict' ? null : workspaceResourceContextFromRequest(scoped);
-  if (!context || context === 'missing' || session.signal.aborted) return;
-  let scopes = sessionScopes.get(session.signal);
-  if (!scopes) sessionScopes.set(session.signal, scopes = new Map());
-  const now = Date.now();
-  for (const [token, scope] of scopes) if (scope.expiresAt <= now) scopes.delete(token);
-  while (scopes.size >= MAX_SESSION_SCOPES) scopes.delete(scopes.keys().next().value!);
-  const token = randomBytes(32).toString('base64url');
-  scopes.set(token, { workspaceId: context.workspaceId, workspaceMemberId: context.workspaceMemberId,
-    expiresAt: now + SCOPE_TTL_SECONDS * 1000 });
-  res.append('Set-Cookie', SCOPE_COOKIE + '=' + token + '; HttpOnly; SameSite=Lax; Max-Age=' + SCOPE_TTL_SECONDS
-    + '; Path=' + session.proxyBasePath);
+type AppTarget = NonNullable<ReturnType<typeof parseAppRequest>>;
+
+/**
+ * F3/F4: resolve the request the project read gate should see. Explicit
+ * Workspace headers always win; a navigation query is next; otherwise a
+ * `/s-<token>/` path scope presents its verified-at-mint identity. A scope
+ * segment that is malformed, expired, or minted for another project or
+ * session is refused outright rather than falling through to the gate.
+ */
+function scopedReadRequest<T extends { get(name: string): string | undefined; headers: IncomingMessage['headers'] }>(
+  req: T, target: AppTarget, signal: AbortSignal | undefined,
+): T | 'forbidden' {
+  if (!target.scopeSegment || hasExplicitWorkspaceHeaders(req.headers)) return req;
+  const scope = resolvePreviewPathScope('dev-preview', target.projectId,
+    parsePreviewPathScopeSegment(target.scopeSegment));
+  if (!scope || (signal && scope.signal !== signal)) return 'forbidden';
+  const params = new URLSearchParams(target.query);
+  if (params.has('workspaceId') || params.has('workspaceMemberId')) return req;
+  return withPreviewPathScopeHeaders(req, scope);
+}
+
+function hasLivePathScope(target: AppTarget): boolean {
+  return Boolean(target.scopeSegment && resolvePreviewPathScope('dev-preview', target.projectId,
+    parsePreviewPathScopeSegment(target.scopeSegment)));
+}
+
+/** Drop only the identity parameters, keeping every other part byte-for-byte. */
+function publicQuery(query: string): string {
+  const rest = query.split('&').filter((part) => {
+    const key = part ? new URLSearchParams(part).keys().next().value : undefined;
+    return key !== undefined && !WORKSPACE_QUERY_PARAMS.has(key);
+  }).join('&');
+  return rest ? '?' + rest : '';
 }
 
 export interface DevPreviewUpgradeHandlerDeps {
@@ -89,9 +94,17 @@ function parseAppRequest(target: string) {
       const key = new URLSearchParams(part).keys().next().value;
       return key === undefined || !PRIVATE_QUERY_PARAMS.has(key);
     }).join('&');
+    // Optional leading `/s-<token>` path scope (F3), stripped before upstream.
+    let local = match[2];
+    let scopeSegment: string | undefined;
+    const first = local?.split('/')[1];
+    if (first?.startsWith('s-')) {
+      scopeSegment = first;
+      local = local!.slice(first.length + 1) || undefined;
+    }
     return {
-      path, query, projectId, needsSlash: match[2] === undefined,
-      upstreamPath: (match[2] ?? '/') + (upstreamQuery ? '?' + upstreamQuery : ''),
+      path, query, projectId, scopeSegment, needsSlash: local === undefined, local: local ?? '/',
+      upstreamPath: (local ?? '/') + (upstreamQuery ? '?' + upstreamQuery : ''),
     };
   } catch {
     return null;
@@ -172,23 +185,39 @@ export function registerDevPreviewRoutes(app: Express, deps: RegisterDevPreviewR
     setDevPreviewIsolationHeaders(res);
     if (getProjectDir(target.projectId) === null) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
     const session = devPreviewProxy.getRunningSession(target.projectId);
-    const scopedReq = withPreviewScope(req, target.query, decision === 'allow' ? session : null);
+    if (target.scopeSegment && decision !== 'allow') return rejectPreviewOrigin(res);
+    const scopedReq = scopedReadRequest(req, target, session?.signal);
+    if (scopedReq === 'forbidden') return sendApiError(res, 403, 'FORBIDDEN', 'Dev preview scope is invalid or expired');
     if (!await authorizeProjectRequest(scopedReq, res, target.projectId, NAVIGATION_READ)) return;
     if (!session || session.signal.aborted) return sendApiError(res, 409, 'CONFLICT', 'dev preview is not running');
+    const publicBasePath = session.proxyBasePath + (target.scopeSegment ? target.scopeSegment + '/' : '');
+    if (req.method === 'GET' && decision === 'allow' && !target.scopeSegment && !hasExplicitWorkspaceHeaders(req.headers)) {
+      // The authorized navigation that carried the workspace identity mints a
+      // session-bound path scope and moves the document under it; relative
+      // and rebased sub-resources (HTTP and WebSocket) then inherit it.
+      const scoped = requestWithWorkspaceNavigationScope(req);
+      const context = scoped === 'conflict' ? null : workspaceResourceContextFromRequest(scoped);
+      if (context && context !== 'missing') {
+        const segment = mintPreviewPathScope({
+          kind: 'dev-preview', projectId: target.projectId, signal: session.signal,
+          workspaceId: context.workspaceId, workspaceMemberId: context.workspaceMemberId,
+        });
+        res.redirect(307, session.proxyBasePath + segment + target.local + publicQuery(target.query));
+        return;
+      }
+    }
     if (req.method === 'GET' && target.needsSlash) {
       // A slash is needed for generated relative JS imports and other assets.
-      res.redirect(307, session.proxyBasePath + (target.query ? '?' + target.query : ''));
+      res.redirect(307, publicBasePath + (target.query ? '?' + target.query : ''));
       return;
     }
-    // Existing daemon call sites install express.json before this route.
-    // Re-encode only a parsed JSON body; form/binary bodies stream as-is.
-    const parsedBody = req.method === 'POST' && req.readableEnded && req.body !== undefined
-      ? Buffer.from(JSON.stringify(req.body)) : undefined;
+    if (req.method === 'POST' && req.readableEnded) {
+      // A body parser consumed the stream; re-encoding it would not be byte-exact.
+      return sendApiError(res, 500, 'INTERNAL_ERROR', 'dev preview request body was consumed before proxying');
+    }
     proxyHttpRequest(session, target.upstreamPath, req, res, {
-      ...(parsedBody ? { parsedBody } : {}),
+      publicBasePath,
       ...(applyPreviewBridge ? { applyPreviewBridge: (html, mime) => applyPreviewBridge(html, mime, req) } : {}),
-      ...(req.method === 'GET' && decision === 'allow'
-        ? { onHtmlResponse: () => setPreviewScopeCookie(req, res, session) } : {}),
     });
   };
   app.get(APP, proxyApp);
@@ -218,8 +247,12 @@ function upgradeReadRequest(req: IncomingMessage, query: string) {
   };
 }
 
+/**
+ * Returns whether this handler claimed the upgrade (F6). Unclaimed sockets are
+ * left untouched so the caller can route them elsewhere or reject them.
+ */
 export function createDevPreviewUpgradeHandler(deps: DevPreviewUpgradeHandlerDeps):
-  (req: IncomingMessage, socket: Duplex, head: Buffer) => void {
+  (req: IncomingMessage, socket: Duplex, head: Buffer) => boolean {
   return (req, socket, head) => {
     const target = parseAppRequest(req.url ?? '');
     if (!target) {
@@ -227,11 +260,17 @@ export function createDevPreviewUpgradeHandler(deps: DevPreviewUpgradeHandlerDep
       if (APP.test((req.url ?? '').split('?')[0]!)) {
         socket.on('error', () => socket.destroy());
         rejectUpgrade(socket, 400);
+        return true;
       }
-      return;
+      return false;
     }
     socket.on('error', () => socket.destroy());
-    if (deps.hasDaemonApiAccess && !deps.hasDaemonApiAccess(req)) return rejectUpgrade(socket, 403);
+    // A live path scope stands in for daemon API credentials, exactly as it
+    // does for the HTTP sub-resources of the same preview document.
+    if (deps.hasDaemonApiAccess && !deps.hasDaemonApiAccess(req) && !hasLivePathScope(target)) {
+      rejectUpgrade(socket, 403);
+      return true;
+    }
     socket.pause();
     void Promise.resolve().then(async () => {
       if (previewDecision(req, target.path, deps) !== 'allow') return rejectUpgrade(socket, 403);
@@ -244,7 +283,8 @@ export function createDevPreviewUpgradeHandler(deps: DevPreviewUpgradeHandlerDep
         json() { return this; },
       }) as unknown as Response;
       const session = deps.devPreviewProxy.getRunningSession(target.projectId);
-      const readRequest = withPreviewScope(upgradeReadRequest(req, target.query), target.query, session);
+      const readRequest = scopedReadRequest(upgradeReadRequest(req, target.query), target, session?.signal);
+      if (readRequest === 'forbidden') return rejectUpgrade(socket, 403);
       if (!await deps.authorizeProjectRequest(readRequest, gateResponse, target.projectId, NAVIGATION_READ)) {
         rejectUpgrade(socket, gateResponse.statusCode >= 400 ? gateResponse.statusCode : 403);
         return;
@@ -253,5 +293,12 @@ export function createDevPreviewUpgradeHandler(deps: DevPreviewUpgradeHandlerDep
       if (!session || session.signal.aborted) return rejectUpgrade(socket, 409);
       proxyWebSocketUpgrade(session, target.upstreamPath, req, socket, head);
     }).catch(() => rejectUpgrade(socket, 500));
+    return true;
   };
+}
+
+/** F6: answer any upgrade no handler claimed, instead of leaving the socket open. */
+export function rejectUnclaimedUpgrade(socket: Duplex): void {
+  socket.on('error', () => socket.destroy());
+  rejectUpgrade(socket, 404);
 }

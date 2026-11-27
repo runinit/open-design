@@ -16,7 +16,9 @@ import {
   reapLeftoverDevPreviewProcesses, rewriteProxiedDevPreviewHtml,
 } from '../src/dev-preview-proxy.js';
 import { projectPoweredPreviewHostname } from '../src/http/powered-preview-origin.js';
-import { createDevPreviewUpgradeHandler, registerDevPreviewRoutes } from '../src/routes/dev-preview.js';
+import {
+  createDevPreviewUpgradeHandler, registerDevPreviewRoutes, rejectUnclaimedUpgrade, skipDevPreviewAppBodies,
+} from '../src/routes/dev-preview.js';
 
 const projectId = 'p1';
 const api = '/api/projects/' + projectId + '/dev-preview';
@@ -188,6 +190,74 @@ describe('dev preview process lifecycle', () => {
     expect(Buffer.byteLength(logs.join('\n'))).toBeLessThanOrEqual(64 * 1024);
     expect(logs.at(-1)).toBe('last message');
     await service.shutdownActive();
+  });
+
+  it('starts without a crash-recovery record when ps is unavailable (F8)', async () => {
+    const child = new MockChild();
+    Object.defineProperty(child, 'pid', { value: 424_242 });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const readProcessIdentitiesFn = vi.fn(async () => {
+      throw Object.assign(new Error('spawn ps ENOENT'), { code: 'ENOENT' });
+    });
+    const service = createDevPreviewProxyService({
+      spawnFn: () => child.asChild(), allocatePortFn: async () => 6301, readinessCheckFn: async () => {},
+      runtimeDataDir: projectDir, readProcessIdentitiesFn,
+    });
+    try {
+      const info = await service.start({ projectId, projectDir, template: 'dx' });
+      expect(info.status).toBe('starting');
+      expect(readProcessIdentitiesFn).toHaveBeenCalledWith([424_242]);
+      await vi.waitFor(() => expect(service.getRunningSession(projectId)).not.toBeNull());
+      await expect(readdir(path.join(projectDir, 'run', 'dev-preview'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('process identity unavailable'), expect.any(Error));
+    } finally {
+      warn.mockRestore();
+      await service.shutdownActive();
+    }
+  });
+
+  it('stops a session at its hard max lifetime even while a WebSocket stays open (F8)', async () => {
+    vi.useFakeTimers();
+    const child = new MockChild();
+    const service = createDevPreviewProxyService({
+      spawnFn: () => child.asChild(), allocatePortFn: async () => 6301, readinessCheckFn: async () => {},
+      maxSessionLifetimeMs: 60_000,
+    });
+    try {
+      await service.start({ projectId, projectDir, template: 'dx', idleTimeoutMs: 30_000 });
+      await vi.advanceTimersByTimeAsync(0);
+      const target = service.getRunningSession(projectId)!;
+      target.openWebSocket();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(child.kill).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+      expect(target.signal.aborted).toBe(true);
+      expect(await service.status(projectId, projectDir)).toMatchObject({
+        active: false, session: { status: 'error', error: expect.stringContaining('maximum lifetime') },
+      });
+    } finally {
+      await service.shutdownActive();
+    }
+  });
+
+  it('defaults the hard max lifetime to four hours', async () => {
+    vi.useFakeTimers();
+    const child = new MockChild();
+    const service = createDevPreviewProxyService({
+      spawnFn: () => child.asChild(), allocatePortFn: async () => 6301, readinessCheckFn: async () => {},
+    });
+    try {
+      await service.start({ projectId, projectDir, template: 'dx' });
+      await vi.advanceTimersByTimeAsync(0);
+      service.getRunningSession(projectId)!.openWebSocket();
+      await vi.advanceTimersByTimeAsync(4 * 60 * 60_000 - 1);
+      expect(child.kill).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+    } finally {
+      await service.shutdownActive();
+    }
   });
 
   it('re-arms the idle countdown only after the last tunnel closes', async () => {
@@ -507,7 +577,8 @@ describe('live dev preview HTTP and upgrade routes', () => {
       if (req.get('x-test-remote-peer')) Object.defineProperty(req.socket, 'remoteAddress', { value: '192.0.2.5' });
       next();
     });
-    app.use(express.json());
+    // Mirrors the daemon: the global JSON parser skips proxied app bodies.
+    app.use(skipDevPreviewAppBodies(express.json()));
     let daemonPort = 0;
     let denyReads = false;
     let denyDaemonAccess = false;
@@ -531,9 +602,11 @@ describe('live dev preview HTTP and upgrade routes', () => {
     registerDevPreviewRoutes(app, { ...deps, applyPreviewBridge: (html, _mime, req) => req.query.odPreviewBridge === '1'
       ? rewriteProxiedDevPreviewHtml(html, base, { injectBridgeScript: '<script data-bridge></script>' }) : html });
     const downstream = createServer(app);
-    downstream.on('upgrade', createDevPreviewUpgradeHandler(deps));
-    downstream.on('upgrade', (req, socket) => {
+    const devPreviewUpgrade = createDevPreviewUpgradeHandler(deps);
+    downstream.on('upgrade', (req, socket, head) => {
+      if (devPreviewUpgrade(req, socket, head)) return;
       if (req.url === '/another-websocket') socket.end('HTTP/1.1 418 Other Handler\r\nContent-Length: 0\r\n\r\n');
+      else rejectUnclaimedUpgrade(socket);
     });
     const sockets = new Set<Socket>();
     try {
@@ -585,52 +658,74 @@ describe('live dev preview HTTP and upgrade routes', () => {
       teamReads = true;
       const unauthorized = await http('GET', base + '?workspaceId=w&workspaceMemberId=unknown');
       expect(unauthorized.status).toBe(403);
-      expect(unauthorized.headers['set-cookie']).toBeUndefined();
-      const html = await http('GET', base + '?odPreviewBridge=1&workspaceId=w&workspaceMemberId=m&app=hello%20you');
+      expect(unauthorized.headers.location).toBeUndefined();
+      // F3: the authorized navigation mints a session-bound path scope and
+      // moves the document under `/s-<token>/`, dropping the identity query.
+      const navigation = await http('GET', base + '?odPreviewBridge=1&workspaceId=w&workspaceMemberId=m&app=hello%20you');
+      expect(navigation.status).toBe(307);
+      expect(navigation.headers['set-cookie']).toBeUndefined();
+      const scopedLocation = /^(.+\/app\/(s-[A-Za-z0-9_-]{43})\/)\?odPreviewBridge=1&app=hello%20you$/.exec(navigation.headers.location!);
+      expect(scopedLocation?.[1]?.startsWith(base)).toBe(true);
+      const scopedBase = scopedLocation![1]!;
+      const scopeSegment = scopedLocation![2]!;
+      const html = await http('GET', navigation.headers.location!);
       expect(html).toMatchObject({ status: 200, headers: {
         'content-type': 'text/html; charset=utf-8', 'document-isolation-policy': 'isolate-and-credentialless',
         'cross-origin-resource-policy': 'cross-origin', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
       } });
       expect(html.headers['content-security-policy']).toBeUndefined();
-      expect(html.headers['set-cookie']).toEqual([expect.stringMatching(
-        /^odDevPreviewScope=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Lax; Max-Age=300; Path=/,
-      )]);
-      expect(html.headers['set-cookie']![0]).toMatch(new RegExp('Path=' + base + '$'));
-      const cookie = html.headers['set-cookie']![0]!.split(';', 1)[0]!;
+      expect(html.headers['set-cookie']).toBeUndefined();
       expect(html.headers['access-control-allow-origin']).toBeUndefined();
       expect(html.body.toString()).toContain('<script data-bridge></script></head>');
-      expect(html.body.toString()).toContain('src="' + base + 'wasm/app.js"');
+      expect(html.body.toString()).toContain('src="' + scopedBase + 'wasm/app.js"');
       expect(html.body.toString().indexOf('data-od-dev-preview-hmr')).toBeLessThan(html.body.toString().indexOf('src="'));
       const hmrScript = /<script data-od-dev-preview-hmr>([\s\S]+?)<\/script>/.exec(html.body.toString())?.[1];
       expect(hmrScript).toBeTruthy();
       expect(hmrScript).not.toContain(String(upstreamPort));
       const window = { WebSocket: class { constructor(readonly url: string) {} } };
-      runInNewContext(hmrScript!, { window, URL, URLSearchParams,
-        location: new URL(origin + base + '?workspaceId=w&workspaceMemberId=m') });
+      runInNewContext(hmrScript!, { window, URL, URLSearchParams, location: new URL(origin + scopedBase) });
       expect(new window.WebSocket('ws://' + host + '/_dioxus?build_id=1').url)
-        .toBe('ws://' + host + base + '_dioxus?build_id=1&workspaceId=w&workspaceMemberId=m');
+        .toBe('ws://' + host + scopedBase + '_dioxus?build_id=1');
       expect(new window.WebSocket('ws://127.0.0.1:' + upstreamPort + '/.well-known/trunk/ws').url)
-        .toBe('ws://' + host + base + '.well-known/trunk/ws?workspaceId=w&workspaceMemberId=m');
+        .toBe('ws://' + host + scopedBase + '.well-known/trunk/ws');
       expect(new window.WebSocket('wss://external.test/_dioxus').url).toBe('wss://external.test/_dioxus');
       expect(upstreamRequests.at(-1)).toEqual({ url: base + '?app=hello%20you', host: '127.0.0.1:' + upstreamPort,
         auth: undefined, cookie: undefined });
       expect((await http('GET', base + 'wasm/app.wasm')).status).toBe(403);
-      expect((await http('GET', base + 'wasm/app.wasm', undefined, { cookie: cookie + 'invalid' })).status).toBe(403);
-      expect((await http('GET', base + 'wasm/app.wasm?workspaceId=w', undefined, { cookie })).status).toBe(403);
-      const asset = await http('GET', base + 'wasm/app.wasm?v=1', undefined, { cookie });
+      const forgedBase = base + 's-' + 'A'.repeat(43) + '/';
+      expect((await http('GET', forgedBase + 'wasm/app.wasm')).status).toBe(403);
+      expect((await http('GET', base + 's-short/wasm/app.wasm')).status).toBe(403);
+      expect((await http('GET', scopedBase + 'wasm/app.wasm?workspaceId=w')).status).toBe(403);
+      // F4: explicit Workspace headers outrank the path scope.
+      expect((await http('GET', scopedBase + 'wasm/app.wasm', undefined,
+        { 'x-od-workspace-id': 'w', 'x-od-workspace-member-id': 'intruder' })).status).toBe(403);
+      // The scope on the normal daemon host grants nothing executable.
+      expect((await control('GET', scopedBase + 'wasm/app.wasm')).status).toBe(403);
+      // Sub-resources inherit the path scope with zero cookies or headers.
+      const asset = await http('GET', scopedBase + 'wasm/app.wasm?v=1', undefined, { cookie: '' });
+      expect(asset.status).toBe(200);
       expect(asset.headers['content-type']).toBe('application/wasm');
       expect(asset.body).toEqual(wasm);
       expect(asset.headers['set-cookie']).toBeUndefined();
-      expect(upstreamRequests.at(-1)?.cookie).toBeUndefined();
-      const postHeaders = { origin, cookie, 'sec-fetch-site': 'same-origin' };
+      expect(upstreamRequests.at(-1)).toMatchObject({ url: base + 'wasm/app.wasm?v=1', cookie: undefined });
+      const postHeaders = { origin, 'sec-fetch-site': 'same-origin' };
       const raw = Buffer.from([0, 255, 42]);
-      expect(await http('POST', base + 'api/save', raw, postHeaders)).toMatchObject({ status: 200, body: raw });
+      expect(await http('POST', scopedBase + 'api/save', raw, postHeaders)).toMatchObject({ status: 200, body: raw });
       const json = { message: 'élé' };
-      expect(await http('POST', base + 'api/save', json, postHeaders)).toMatchObject({
+      expect(await http('POST', scopedBase + 'api/save', json, postHeaders)).toMatchObject({
         status: 200, body: Buffer.from(JSON.stringify(json)),
       });
+      // F5: bodies reach upstream byte-for-byte, never re-encoded by a parser.
+      const bigInt = Buffer.from('{"big":9007199254740993}');
+      expect(await http('POST', scopedBase + 'api/save', bigInt, { ...postHeaders, 'content-type': 'application/json' }))
+        .toMatchObject({ status: 200, body: bigInt });
+      expect(await http('POST', scopedBase + 'api/save', Buffer.alloc(0), { ...postHeaders, 'content-type': 'application/json' }))
+        .toMatchObject({ status: 200, body: Buffer.alloc(0) });
+      const scalar = Buffer.from(' "text" ');
+      expect(await http('POST', scopedBase + 'api/save', scalar, { ...postHeaders, 'content-type': 'application/json' }))
+        .toMatchObject({ status: 200, body: scalar });
       expect((await control('POST', base + 'api/save', raw)).status).toBe(403);
-      expect((await http('POST', base + 'api/save', raw, { ...postHeaders, origin: 'https://foreign.example' })).status).toBe(403);
+      expect((await http('POST', scopedBase + 'api/save', raw, { ...postHeaders, origin: 'https://foreign.example' })).status).toBe(403);
       teamReads = false;
       expect((await http('GET', base + '?name=app.wasm')).headers['content-type']).toBe('text/html; charset=utf-8');
       expect((await http('GET', base + 'bad-redirect')).status).toBe(502);
@@ -642,6 +737,20 @@ describe('live dev preview HTTP and upgrade routes', () => {
       const unrelatedHandshake = readHandshake(unrelated);
       upgradeHttp(unrelated, host, '/another-websocket', origin);
       expect((await unrelatedHandshake).toString()).toContain('HTTP/1.1 418 Other Handler');
+
+      // F6: an upgrade nobody claims is answered 404 and closed, not left hanging.
+      const unclaimed = wsClient();
+      const unclaimedClosed = once(unclaimed, 'close');
+      const unclaimedHandshake = readHandshake(unclaimed);
+      upgradeHttp(unclaimed, normalHost, '/api/projects/p1/not-a-socket', 'http://' + normalHost);
+      expect((await unclaimedHandshake).toString()).toContain('HTTP/1.1 404 Not Found');
+      unclaimed.end();
+      await unclaimedClosed;
+
+      const forgedScope = wsClient();
+      const forgedScopeHandshake = readHandshake(forgedScope);
+      upgradeHttp(forgedScope, host, forgedBase + '_dioxus', origin, undefined, '');
+      expect((await forgedScopeHandshake).toString()).toContain('HTTP/1.1 403');
 
       const foreign = wsClient();
       const foreignHandshake = readHandshake(foreign);
@@ -670,8 +779,8 @@ describe('live dev preview HTTP and upgrade routes', () => {
         const separator = data.indexOf('\r\n\r\n');
         return separator >= 0 && data.length >= separator + 7;
       });
-      const accept = upgradeHttp(client, host, base + '_dioxus?build_id=123', origin,
-        Buffer.from([0x81, 0x81, 1, 2, 3, 4, 0x78 ^ 1]), cookie);
+      const accept = upgradeHttp(client, host, scopedBase + '_dioxus?build_id=123', origin,
+        Buffer.from([0x81, 0x81, 1, 2, 3, 4, 0x78 ^ 1]), '');
       const bytes = await echoed;
       const headerEnd = bytes.indexOf('\r\n\r\n');
       const response = bytes.toString('utf8', 0, headerEnd).toLowerCase();
@@ -682,7 +791,10 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect(upstreamRequests.at(-1)).toEqual({ url: '/_dioxus?build_id=123', host: '127.0.0.1:' + upstreamPort, auth: undefined, cookie: undefined });
       await vi.advanceTimersByTimeAsync(300_000);
       expect(child.kill).not.toHaveBeenCalled(); // Silent socket is still healthy.
-      expect((await http('GET', base + 'wasm/app.wasm', undefined, { cookie })).status).toBe(403); // Expired cookie.
+      expect((await http('GET', scopedBase + 'wasm/app.wasm')).status).toBe(200); // Still within the scope TTL.
+      await vi.advanceTimersByTimeAsync(301_000);
+      expect((await http('GET', scopedBase + 'wasm/app.wasm')).status).toBe(403); // Expired scope.
+      expect(scopeSegment).toMatch(/^s-/);
       teamReads = false;
       const closed = once(client, 'close');
       expect((await control('POST', api + '/stop')).status).toBe(200);

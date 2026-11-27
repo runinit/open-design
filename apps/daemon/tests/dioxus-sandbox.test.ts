@@ -140,6 +140,43 @@ describe('Dioxus sandbox source safety gate (P1-4)', () => {
     if (!verdict.ok) expect(verdict.message).not.toMatch(/secret|escape|extra/i);
   });
 
+  it.each([
+    ['use alias', 'use std::include_str as inc;\nfn f() { let _ = inc!("/etc/passwd"); }\nrsx! { div {} }'],
+    ['prelude path', 'fn f() { let _ = std::prelude::v1::include_str!("/etc/passwd"); }\nrsx! { div {} }'],
+    ['macro_rules invoking include_str', 'macro_rules! m { ($i:ident) => { $i!("/etc/passwd") } }\nfn f() { let _ = m!(include_str); }'],
+    ['macro_rules meta attribute', 'macro_rules! m { ($a:meta) => { #[$a] mod x; } }\nm!(path = "/etc/passwd");'],
+    ['macro_rules raw ident', 'r#macro_rules! m { () => {} }'],
+    ['raw path attribute', '#[r#path = "/etc/passwd"]\nmod x;'],
+    ['raw include ident', 'fn f() { let _ = r#include_str!("/etc/passwd"); }'],
+    ['use env alias', 'use std::env as e;\nfn f() { let _ = e!("HOME"); }'],
+    ['grouped use env', 'use std::{env as e};\nfn f() { let _ = e!("HOME"); }'],
+    ['raw byte string escape', 'fn f() { let _ = br"\\"; let _ = include_str!("/etc/passwd"); }'],
+    ['raw c string escape', 'fn f() { let _ = cr"\\"; let _ = include_str!("/etc/passwd"); }'],
+    ['raw byte hashed string', 'fn f() { let _ = br#"\\"#; let _ = include_str!("/etc/passwd"); }'],
+    ['nested block comment', '/* outer /* inner */ still comment */ fn f() { let _ = include_str!("/etc/passwd"); }'],
+    ['metavar invocation', 'fn f() { let _ = $x!(); }'],
+    ['metavar attribute', '#![$a]\nfn f() {}'],
+    ['cfg_attr path', '#[cfg_attr(all(), path = "/etc/passwd")]\nmod x;'],
+    ['asset traversal', 'const A: Asset = asset!("/../../etc/passwd");\nrsx! { div {} }'],
+    ['asset nested traversal', 'const A: Asset = asset!("/assets/../../secret.css");'],
+    ['asset outside assets', 'const A: Asset = asset!("/src/main.rs");'],
+    ['asset windows drive', 'const A: Asset = asset!("C:/Windows/win.ini");'],
+    ['asset escaped traversal', 'const A: Asset = asset!("/assets/\\x2e\\x2e/x");'],
+    ['mg traversal', 'const A: Asset = manganis::mg!("/../x.css");'],
+    ['asset non-literal', 'const A: Asset = asset!(concat!("/as", "sets/x.css"));'],
+  ])('rejects rustc bypass PoC: %s', (_label, source) => {
+    expect(validateDioxusArtifactSource(source).ok).toBe(false);
+  });
+
+  it.each([
+    'const A: Asset = asset!("/assets/main.css");\nrsx! { div {} }',
+    'const A: Asset = asset!("assets/img/logo.png");\nrsx! { div {} }',
+    'fn f() { let _ = br"ok"; let _ = cr#"ok"#; let _ = b\'x\'; }\nrsx! { div {} }',
+    '/* a /* b */ c */\nrsx! { div {} }',
+  ])('accepts safe literal forms %j', (source) => {
+    expect(validateDioxusArtifactSource(source)).toEqual({ ok: true });
+  });
+
   it('names the offending macro family without leaking host paths', () => {
     const verdict = validateDioxusArtifactSource('let _ = std::env!("/home/daemon/.api-token");');
     expect(verdict).toEqual({ ok: false, message: expect.stringContaining("'env!'") });
@@ -638,7 +675,7 @@ describe('Dioxus sandbox HTTP hardening (P1-4, P2-4, P3-3, P3-4)', () => {
     }
   });
 
-  it('mints a preview scope on navigation and honors it for sub-resources', async () => {
+  it('redirects an authorized navigation onto a path scope that carries sub-resources without cookies', async () => {
     const { server, base } = await startTeamServer();
     try {
       const headers = {
@@ -648,28 +685,61 @@ describe('Dioxus sandbox HTTP hardening (P1-4, P2-4, P3-3, P3-4)', () => {
       };
       const built = (await (await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
         method: 'POST', headers, body: JSON.stringify({ entry: 'Card.rs' }),
-      })).json()) as { previewUrl: string };
-      const nav = '?workspaceId=w1&workspaceMemberId=m1';
+      })).json()) as { previewUrl: string; bundleId: string };
+      const nav = '?workspaceId=w1&workspaceMemberId=m1&theme=dark';
       const assetPath = built.previewUrl.replace('/index.html', '/wasm/app_bg.wasm');
       // No scope yet: a headerless, queryless asset fetch is forbidden.
       expect((await fetch(`${base}${assetPath}`)).status).toBe(403);
-      const navigation = await fetch(`${base}${built.previewUrl}${nav}`);
-      expect(navigation.status).toBe(200);
-      const setCookies: string[] = typeof (navigation.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
-        ? (navigation.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
-        : [navigation.headers.get('set-cookie') ?? ''];
-      const setCookie = setCookies.join('; ');
-      expect(setCookie).toMatch(/od_dx_scope_[0-9a-f]{16}=/);
-      expect(setCookie).toMatch(/HttpOnly/i);
-      expect(setCookie).toMatch(/Path=\/api\/projects\/team1\/dioxus-sandbox\/preview\//);
-      const cookie = setCookie.split(';')[0]!;
-      // The cookie now carries the sub-resource load without any query.
-      const subResource = await fetch(`${base}${assetPath}`, { headers: { cookie } });
-      expect(subResource.status).toBe(200);
-      expect(await subResource.text()).toBe('team');
-      // A forged token for the same cookie name is still forbidden.
-      const forged = await fetch(`${base}${assetPath}`, { headers: { cookie: `${cookie.split('=')[0]}=forged` } });
-      expect(forged.status).toBe(403);
+      // An unauthorized identity mints nothing.
+      const denied = await fetch(`${base}${built.previewUrl}?workspaceId=w1&workspaceMemberId=intruder`, { redirect: 'manual' });
+      expect(denied.status).toBe(403);
+      const navigation = await fetch(`${base}${built.previewUrl}${nav}`, { redirect: 'manual' });
+      expect(navigation.status).toBe(307);
+      expect(navigation.headers.get('set-cookie')).toBeNull();
+      const location = navigation.headers.get('location')!;
+      const match = new RegExp(`^/api/projects/team1/dioxus-sandbox/preview/(s-[A-Za-z0-9_-]{43})/${built.bundleId}/index\\.html\\?theme=dark$`)
+        .exec(location);
+      expect(match).not.toBeNull();
+      const segment = match![1]!;
+      const scopedRoot = `${base}/api/projects/team1/dioxus-sandbox/preview/${segment}/${built.bundleId}`;
+      const html = await fetch(`${base}${location}`);
+      expect(html.status).toBe(200);
+      expect(await html.text()).toContain("import('./wasm/od_dioxus_sandbox.js')");
+      // Relative sub-resources inherit `/s-<token>/` with zero cookies or headers.
+      const script = await fetch(`${scopedRoot}/wasm/od_dioxus_sandbox.js`);
+      expect(script.status).toBe(200);
+      const wasm = await fetch(`${scopedRoot}/wasm/app_bg.wasm`);
+      expect(wasm.status).toBe(200);
+      expect(wasm.headers.get('content-type')).toBe('application/wasm');
+      expect(await wasm.text()).toBe('team');
+      // Forged, malformed, and cross-project scopes are forbidden.
+      const forged = `s-${'A'.repeat(43)}`;
+      expect((await fetch(`${base}/api/projects/team1/dioxus-sandbox/preview/${forged}/${built.bundleId}/wasm/app_bg.wasm`)).status).toBe(403);
+      expect((await fetch(`${base}/api/projects/team1/dioxus-sandbox/preview/s-short/${built.bundleId}/wasm/app_bg.wasm`)).status).toBe(403);
+      expect((await fetch(`${base}/api/projects/other/dioxus-sandbox/preview/${segment}/index.html`)).status).toBe(404);
+      // F4: explicit Workspace headers take precedence over the path scope.
+      const wrongHeaders = { 'x-od-workspace-id': 'w1', 'x-od-workspace-member-id': 'intruder' };
+      expect((await fetch(`${scopedRoot}/wasm/app_bg.wasm`, { headers: wrongHeaders })).status).toBe(403);
+      // Expired scopes are forbidden.
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 11 * 60 * 1000 });
+      try {
+        expect((await fetch(`${scopedRoot}/wasm/app_bg.wasm`)).status).toBe(403);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  it('rejects a live scope minted for a different project', async () => {
+    const { mintPreviewPathScope } = await import('../src/http/preview-path-scope.js');
+    const { server, base } = await startTeamServer();
+    try {
+      const segment = mintPreviewPathScope({ kind: 'dioxus-sandbox', projectId: 'elsewhere', workspaceId: 'w1', workspaceMemberId: 'm1' });
+      expect((await fetch(`${base}/api/projects/team1/dioxus-sandbox/preview/${segment}/index.html`)).status).toBe(403);
+      const devScope = mintPreviewPathScope({ kind: 'dev-preview', projectId: 'team1', workspaceId: 'w1', workspaceMemberId: 'm1' });
+      expect((await fetch(`${base}/api/projects/team1/dioxus-sandbox/preview/${devScope}/index.html`)).status).toBe(403);
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
     }

@@ -919,7 +919,10 @@ import { registerRunRoutes } from './routes/runs.js';
 import { composeRunTerminalHooks, createRunNoticeLog } from './runtimes/run-notices.js';
 import { registerStrategyRolloutRoutes } from './routes/strategy-rollout.js';
 import { registerTerminalRoutes } from './routes/terminal.js';
-import { createDevPreviewUpgradeHandler, registerDevPreviewRoutes } from './routes/dev-preview.js';
+import {
+  createDevPreviewUpgradeHandler, registerDevPreviewRoutes, rejectUnclaimedUpgrade, skipDevPreviewAppBodies,
+} from './routes/dev-preview.js';
+import { hasValidPreviewPathScope } from './http/preview-path-scope.js';
 import { registerDioxusSandboxRoutes } from './routes/dioxus-sandbox.js';
 import { registerRustPreviewBridgeRoutes } from './routes/rust-preview-bridges.js';
 import { registerBrowserSessionRoutes } from './routes/browser-sessions.js';
@@ -3314,7 +3317,9 @@ export async function startServer({
   // exactly the incidents it was built for, and silently: the uploader reports
   // `res.ok` and the export continues without the evidence.
   app.use(CHAT_SCROLL_FORENSICS_PATH, chatScrollForensicsBodyParser);
-  app.use(express.json({ limit: '4mb', verify: captureJsonBodySize }));
+  // Proxied live-preview app requests (server functions, form posts) must
+  // reach the dev server byte-for-byte; the route streams them, bounded.
+  app.use(skipDevPreviewAppBodies(express.json({ limit: '4mb', verify: captureJsonBodySize })));
   const projectPreviewScopes = createProjectPreviewScopeRegistry();
 
   // Plan §3.K1 — API-token middleware.
@@ -3341,6 +3346,12 @@ export async function startServer({
     ]);
     app.use('/api', (req, res, next) => {
       if (openProbePaths.has(req.path)) return next();
+      // Path-scoped team previews (Dioxus sandbox bundles, live dev preview
+      // app requests) carry a server-minted, project-bound opaque token in
+      // the path; the route re-verifies the scope and the project read gate.
+      if ((req.method === 'GET' || req.method === 'POST') && hasValidPreviewPathScope('/api' + req.path)) {
+        return next();
+      }
       if (req.method === 'GET') {
         const previewAsset = parseProjectPreviewAssetPath(req.path);
         if (
@@ -18883,12 +18894,17 @@ export async function startServer({
     let server;
     try {
       server = app.listen(port, host);
-      server.on('upgrade', createDevPreviewUpgradeHandler({
+      const devPreviewUpgrade = createDevPreviewUpgradeHandler({
         ...devPreviewDeps,
         hasDaemonApiAccess: (req) => !apiTokenAuthEnabled
           || isLoopbackPeerAddress(req.socket.remoteAddress)
           || isApiTokenAuthorization(req.headers.authorization),
-      }));
+      });
+      // The daemon serves no other WebSocket endpoints; any upgrade the
+      // dev-preview handler does not claim gets a prompt 404 + close.
+      server.on('upgrade', (req, socket, head) => {
+        if (!devPreviewUpgrade(req, socket, head)) rejectUnclaimedUpgrade(socket);
+      });
       server.once('listening', () => {
         // Widen the between-request idle window so kept-alive sockets
         // belonging to chat/SSE clients survive the gaps between bursts.

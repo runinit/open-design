@@ -273,6 +273,9 @@ import {
   rewriteInlinedScriptAssetRefs,
 } from './file-viewer-preview-assets';
 import { resolvePoweredPreviewUrl } from '../runtime/powered-preview';
+import {
+  dioxusPreviewCacheKey, getCachedDioxusPreview, resolveDioxusPreviewFrameUrl, setCachedDioxusPreview,
+} from '../runtime/dioxus-preview';
 import { saveTemplate } from '../state/projects';
 import type {
   LiveArtifactEventItem,
@@ -7144,14 +7147,17 @@ function ReactComponentViewer({
 type DioxusBuildState =
   | { status: 'idle' }
   | { status: 'building' }
-  | { status: 'ready'; previewUrl: string }
+  | { status: 'ready'; previewUrl: string; frameUrl: string | null }
   | { status: 'error'; message: string; logs: string };
 
 // Minimal `dioxus-component` viewer (mirrors the `react-component` Preview/
 // Code shape): the web stays presentation-only and drives the daemon's
 // `/api/projects/:id/dioxus-sandbox/build` endpoint over HTTP, rendering
 // the returned `previewUrl` in an iframe. Toolchain and compiler failures
-// surface the daemon's message and logs instead of a blank pane.
+// surface the daemon's message and logs instead of a blank pane. The frame
+// loads from the project's powered preview origin (the only origin where the
+// daemon lets the WASM bundle execute), and a successful build is cached per
+// file version so switching tabs does not recompile; Reload forces a rebuild.
 function DioxusComponentViewer({
   projectId,
   file,
@@ -7165,6 +7171,7 @@ function DioxusComponentViewer({
   const [source, setSource] = useState<string | null>(null);
   const [build, setBuild] = useState<DioxusBuildState>({ status: 'idle' });
   const [buildKey, setBuildKey] = useState(0);
+  const consumedBuildKey = useRef(0);
 
   useEffect(() => {
     setSource(null);
@@ -7180,8 +7187,26 @@ function DioxusComponentViewer({
   useEffect(() => {
     if (mode !== 'preview') return;
     const controller = new AbortController();
-    setBuild({ status: 'building' });
     let cancelled = false;
+    const cacheKey = dioxusPreviewCacheKey({
+      projectId, fileName: file.name, mtime: file.mtime, size: file.size,
+      workspaceId: workspaceContext?.workspaceId, workspaceMemberId: workspaceContext?.workspaceMemberId,
+    });
+    const forceRebuild = buildKey !== consumedBuildKey.current;
+    consumedBuildKey.current = buildKey;
+    const showReady = async (previewUrl: string) => {
+      const frameUrl = await resolveDioxusPreviewFrameUrl(projectId, previewUrl);
+      if (!cancelled && !controller.signal.aborted) setBuild({ status: 'ready', previewUrl, frameUrl });
+    };
+    const cached = forceRebuild ? undefined : getCachedDioxusPreview(cacheKey);
+    if (cached) {
+      void showReady(cached);
+      return () => {
+        cancelled = true;
+        controller.abort();
+      };
+    }
+    setBuild({ status: 'building' });
     void (async () => {
       try {
         const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -7204,7 +7229,8 @@ function DioxusComponentViewer({
           setBuild({ status: 'error', message, logs: typeof body?.logs === 'string' ? body.logs : '' });
           return;
         }
-        setBuild({ status: 'ready', previewUrl: body.previewUrl });
+        setCachedDioxusPreview(cacheKey, body.previewUrl);
+        await showReady(body.previewUrl);
       } catch (err) {
         if (cancelled || controller.signal.aborted) return;
         setBuild({
@@ -7218,7 +7244,7 @@ function DioxusComponentViewer({
       cancelled = true;
       controller.abort();
     };
-  }, [mode, buildKey, projectId, file.name, file.mtime, workspaceContext, t]);
+  }, [mode, buildKey, projectId, file.name, file.mtime, file.size, workspaceContext, t]);
 
   return (
     <div className="viewer dioxus-component-viewer">
@@ -7267,8 +7293,12 @@ function DioxusComponentViewer({
           <iframe
             data-testid="dioxus-component-preview-frame"
             title={file.name}
-            sandbox={HTML_PREVIEW_SANDBOX}
-            src={workspaceResourceUrl(build.previewUrl, workspaceContext)}
+            // Powered origin: the daemon lifts its CSP sandbox there so the
+            // WASM bundle runs. Without one (remote/unsupported), fall back
+            // to the inert same-origin URL rather than a broken frame.
+            sandbox={build.frameUrl ? POWERED_PREVIEW_SANDBOX : HTML_PREVIEW_SANDBOX}
+            allow={build.frameUrl ? POWERED_PREVIEW_ALLOW : undefined}
+            src={workspaceResourceUrl(build.frameUrl ?? build.previewUrl, workspaceContext)}
             style={{ width: '100%', height: '100%', border: 0 }}
           />
         ) : build.status === 'error' ? (
