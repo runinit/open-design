@@ -113,6 +113,8 @@ interface McpToolCallResult {
 }
 
 const SAFE_MCP_DAEMON_RETRY_CALLS = new Set([
+  'dev_preview_status',
+  'dioxus_sandbox_status',
   'get_active_context',
   'get_artifact',
   'get_file',
@@ -126,6 +128,8 @@ const SAFE_MCP_DAEMON_RETRY_CALLS = new Set([
   'list_resources',
   'list_skills',
   'read_resource',
+  'rust_previews_detect',
+  'rust_previews_snapshots',
   'search_files',
 ]);
 
@@ -359,6 +363,124 @@ const EXTERNAL_PLUGIN_CONTEXT_ARG = {
   description:
     'Bounded self-reported distribution context. Used for product analytics only, never authorization or billing.',
 } as const;
+
+interface RustUiToolRoute {
+  path: string;
+  scope: 'project' | 'workspace' | 'daemon';
+  method: 'GET' | 'POST';
+  title: string;
+  description: string;
+  summary: string;
+  properties?: Record<string, RuntimeJsonSchema>;
+  required?: string[];
+  openWorld?: boolean;
+}
+
+// The daemon owns preview execution, project authorization, and registry import.
+// Keep routing and the advertised input shapes together in this HTTP adapter.
+const RUST_UI_TOOL_ROUTES = new Map<string, RustUiToolRoute>(Object.entries({
+  dev_preview_status: {
+    path: '/dev-preview/status', scope: 'project', method: 'GET',
+    title: 'Check development preview',
+    description: 'Check the detected Rust WASM dev preview template and active session.',
+    summary: 'Read the development preview status.',
+  },
+  dev_preview_start: {
+    path: '/dev-preview/start', scope: 'project', method: 'POST',
+    title: 'Start development preview',
+    description: 'Start the local Rust WASM development preview for a project.',
+    summary: 'Development preview session requested.',
+    properties: {
+      template: { type: 'string', enum: ['dx', 'trunk', 'leptos'], description: 'Defaults to the detected template.' },
+      idleTimeoutMs: { type: 'number', description: 'Idle timeout in milliseconds.' },
+    },
+  },
+  dev_preview_stop: {
+    path: '/dev-preview/stop', scope: 'project', method: 'POST',
+    title: 'Stop development preview',
+    description: 'Stop the development preview session for a project.',
+    summary: 'Development preview stopped.',
+  },
+  dioxus_sandbox_status: {
+    path: '/api/dioxus-sandbox/status', scope: 'daemon', method: 'GET',
+    title: 'Check Dioxus sandbox',
+    description: 'Check the local Dioxus sandbox and toolchain availability.',
+    summary: 'Read the Dioxus sandbox status.',
+  },
+  dioxus_sandbox_build: {
+    path: '/dioxus-sandbox/build', scope: 'project', method: 'POST',
+    title: 'Build Dioxus preview',
+    description: 'Build a Dioxus sandbox preview using either a project Rust entry or inline Rust source.',
+    summary: 'Dioxus sandbox preview built.',
+    properties: {
+      entry: { type: 'string', description: 'Project-relative .rs entry path.' },
+      sourceRs: { type: 'string', description: 'Inline Rust source. Takes precedence over entry.' },
+      css: { type: 'string', description: 'Optional stylesheet for the preview.' },
+      release: { type: 'boolean', description: 'Build in release mode.' },
+    },
+  },
+  rust_previews_detect: {
+    path: '/rust-previews/detect', scope: 'project', method: 'GET',
+    title: 'Detect Rust UI preview modes',
+    description: 'Detect the Rust UI framework and available preview modes and targets.',
+    summary: 'Read the Rust UI preview capabilities.',
+  },
+  rust_previews_snapshots: {
+    path: '/rust-previews/snapshots', scope: 'project', method: 'GET',
+    title: 'List Rust UI snapshots',
+    description: 'List existing native Rust UI snapshots for a project.',
+    summary: 'Read the native Rust UI snapshot list.',
+  },
+  rust_previews_capture: {
+    path: '/rust-previews/snapshots/capture', scope: 'project', method: 'POST',
+    title: 'Capture Rust UI snapshot',
+    description: 'Capture a native Rust UI snapshot from a local Cargo example or test.',
+    summary: 'Native Rust UI snapshot captured.',
+    properties: {
+      mode: { type: 'string', enum: ['example', 'test'] },
+      target: { type: 'string', description: 'Cargo example or test target.' },
+      outputName: { type: 'string', description: 'Snapshot PNG filename.' },
+      label: { type: 'string', description: 'Optional display label.' },
+      allowNativeSnapshot: { type: 'boolean', description: 'Per-request opt-in. The daemon must also enable native capture.' },
+    },
+    required: ['mode', 'target', 'outputName'],
+  },
+  import_rust_ui_design_system: {
+    path: '/api/design-systems/import/rust-ui', scope: 'workspace', method: 'POST',
+    title: 'Import Rust UI design system',
+    description: 'Import a Rust UI registry item into the OpenDesign design-system catalog.',
+    summary: 'Rust UI design system imported.',
+    properties: {
+      reference: { type: 'string', description: 'Rust UI registry reference, such as rust-ui:button.' },
+      name: { type: 'string', description: 'Optional display name override.' },
+      importMode: { type: 'string', enum: ['normalized', 'hybrid', 'verbatim'] },
+      craftApplies: { type: 'array', items: { type: 'string' }, description: 'Craft sections that apply to this system.' },
+    },
+    required: ['reference'],
+    openWorld: true,
+  },
+} satisfies Record<string, RustUiToolRoute>));
+
+function rustUiToolDefinitions() {
+  return Array.from(RUST_UI_TOOL_ROUTES, ([name, tool]) => ({
+    name,
+    description: tool.description,
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        ...(tool.scope === 'project' ? { project: { type: 'string', description: 'Project id (UUID) or name substring.' } } : {}),
+        ...tool.properties,
+      },
+      required: [...(tool.scope === 'project' ? ['project'] : []), ...(tool.required ?? [])],
+      additionalProperties: false,
+    },
+    annotations: {
+      ...(tool.method === 'GET' ? READ_ANNOTATIONS : WRITE_ANNOTATIONS),
+      ...(tool.openWorld ? { openWorldHint: true } : {}),
+      title: tool.title,
+    },
+  }));
+}
 
 export const TOOL_DEFS = [
   {
@@ -859,6 +981,7 @@ export const TOOL_DEFS = [
     },
     annotations: { ...READ_ANNOTATIONS, title: 'List OpenDesign agents' },
   },
+  ...rustUiToolDefinitions(),
 ];
 
 export function localMcpToolDefinitions() {
@@ -867,6 +990,7 @@ export function localMcpToolDefinitions() {
 
 type RuntimeJsonSchema = {
   type?: string;
+  description?: string;
   enum?: unknown[];
   required?: string[];
   properties?: Record<string, RuntimeJsonSchema>;
@@ -2166,6 +2290,10 @@ async function handleMcpToolCall(
   options: HandleMcpToolCallOptions = {},
 ): Promise<McpToolCallResult> {
   try {
+    if (typeof name === 'string') {
+      const rustUiTool = RUST_UI_TOOL_ROUTES.get(name);
+      if (rustUiTool) return await callRustUiTool(baseUrl, name, rustUiTool, args);
+    }
     const workspaceContext = PROJECT_OR_RUN_TOOLS.has(String(name))
       ? await resolveMcpWorkspaceContext(baseUrl)
       : null;
@@ -2387,6 +2515,36 @@ async function handleMcpToolCall(
   }
 }
 
+async function callRustUiTool(
+  baseUrl: string,
+  name: string,
+  tool: RustUiToolRoute,
+  args: McpArgs,
+): Promise<McpToolCallResult> {
+  validateMcpToolArgs(name, args);
+  if (tool.scope === 'project') requireString(args.project, 'project');
+  if (name === 'dioxus_sandbox_build' && args.entry === undefined && args.sourceRs === undefined) {
+    throw new Error('entry or sourceRs is required');
+  }
+
+  const workspace = tool.scope === 'daemon' ? null : await resolveMcpWorkspaceContext(baseUrl);
+  const headers = workspace?.headers;
+  const project = tool.scope === 'project' ? await resolveProjectArg(baseUrl, args.project, headers) : null;
+  const prefix = project ? `/api/projects/${encodeURIComponent(project.id)}` : '';
+  const url = `${baseUrl}${prefix}${tool.path}`;
+  const response = await fetch(url, tool.method === 'GET' ? (headers ? { headers } : undefined) : {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(Object.fromEntries(Object.keys(tool.properties ?? {}).map((key) => [key, args[key]]))),
+  });
+  if (!response.ok) throw new Error(await formatDaemonError(response, url));
+  const data = (await response.json()) as JsonObject;
+  return {
+    content: [{ type: 'text', text: tool.summary }],
+    structuredContent: project ? withActiveEcho(data, project.active, project.resolved) : data,
+  };
+}
+
 async function writeFile(
   baseUrl: string,
   args: McpArgs,
@@ -2472,9 +2630,12 @@ async function formatDaemonError(resp: Response, url: string): Promise<string> {
   const body = await safeText(resp);
   let detail = body || resp.statusText;
   try {
-    const parsed = JSON.parse(body) as { error?: { message?: string; code?: string } };
+    const parsed = JSON.parse(body) as { error?: { message?: string; code?: string }; ok?: boolean; code?: string; message?: string };
     if (parsed?.error?.message) {
       detail = `${parsed.error.code ?? 'error'}: ${parsed.error.message}`;
+    } else if (parsed?.ok === false && typeof parsed.code === 'string' && typeof parsed.message === 'string') {
+      // The Dioxus build route returns a typed failure with diagnostics.
+      detail = `${parsed.code}: ${parsed.message}`;
     }
   } catch {
     // body wasn't JSON; fall through with the raw text.
