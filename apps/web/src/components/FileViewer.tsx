@@ -68,6 +68,7 @@ import {
   workspaceAccountScopedCacheKey,
   workspaceIdentityCacheKey,
   workspaceProjectHeaders,
+  workspaceResourceUrl,
 } from '../collab/workspace-identity';
 import {
   anonymizeArtifactId,
@@ -2035,6 +2036,9 @@ export const FileViewer = memo(function FileViewer({
         manualEditEntryAllowed={manualEditEntryAllowed}
       />
     );
+  }
+  if (rendererMatch?.renderer.id === 'dioxus-component') {
+    return <DioxusComponentViewer projectId={projectId} file={file} />;
   }
   if (rendererMatch?.renderer.id === 'react-component') {
     return (
@@ -7131,6 +7135,149 @@ function ReactComponentViewer({
           </PreviewDrawOverlay>
         ) : (
           <CodeWithLines text={source} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+type DioxusBuildState =
+  | { status: 'idle' }
+  | { status: 'building' }
+  | { status: 'ready'; previewUrl: string }
+  | { status: 'error'; message: string; logs: string };
+
+// Minimal `dioxus-component` viewer (mirrors the `react-component` Preview/
+// Code shape): the web stays presentation-only and drives the daemon's
+// `/api/projects/:id/dioxus-sandbox/build` endpoint over HTTP, rendering
+// the returned `previewUrl` in an iframe. Toolchain and compiler failures
+// surface the daemon's message and logs instead of a blank pane.
+function DioxusComponentViewer({
+  projectId,
+  file,
+}: {
+  projectId: string;
+  file: ProjectFile;
+}) {
+  const t = useT();
+  const { workspaceContext } = useProjectCollabContext();
+  const [mode, setMode] = useState<'preview' | 'source'>('preview');
+  const [source, setSource] = useState<string | null>(null);
+  const [build, setBuild] = useState<DioxusBuildState>({ status: 'idle' });
+  const [buildKey, setBuildKey] = useState(0);
+
+  useEffect(() => {
+    setSource(null);
+    let cancelled = false;
+    void fetchProjectFileText(projectId, file.name, { workspaceContext }).then((text) => {
+      if (!cancelled) setSource(text ?? '');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, file.name, file.mtime, workspaceContext]);
+
+  useEffect(() => {
+    if (mode !== 'preview') return;
+    const controller = new AbortController();
+    setBuild({ status: 'building' });
+    let cancelled = false;
+    void (async () => {
+      try {
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (workspaceContext) Object.assign(headers, workspaceProjectHeaders(workspaceContext));
+        const resp = await fetch(
+          `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox/build`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ entry: file.name }),
+            signal: controller.signal,
+          },
+        );
+        const body = await resp.json().catch(() => null);
+        if (cancelled || controller.signal.aborted) return;
+        if (!resp.ok || !body || body.ok !== true || typeof body.previewUrl !== 'string') {
+          const message = typeof body?.message === 'string' && body.message
+            ? body.message
+            : t('fileViewer.previewUnavailable');
+          setBuild({ status: 'error', message, logs: typeof body?.logs === 'string' ? body.logs : '' });
+          return;
+        }
+        setBuild({ status: 'ready', previewUrl: body.previewUrl });
+      } catch (err) {
+        if (cancelled || controller.signal.aborted) return;
+        setBuild({
+          status: 'error',
+          message: err instanceof Error ? err.message : t('fileViewer.previewUnavailable'),
+          logs: '',
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [mode, buildKey, projectId, file.name, file.mtime, workspaceContext, t]);
+
+  return (
+    <div className="viewer dioxus-component-viewer">
+      <div className="viewer-toolbar">
+        <div className="viewer-toolbar-left">
+          <button
+            type="button"
+            className="icon-only od-tooltip"
+            onClick={() => setBuildKey((n) => n + 1)}
+            title={`${t('fileViewer.reload')} ${t('fileViewer.preview')}`}
+            data-tooltip={`${t('fileViewer.reload')} ${t('fileViewer.preview')}`}
+            data-tooltip-placement="bottom"
+            aria-label={`${t('fileViewer.reloadAria')} ${t('fileViewer.preview')}`}
+          >
+            <Icon name="reload" size={14} />
+          </button>
+          <span className="viewer-meta">
+            {file.name} · {humanSize(file.size)}
+          </span>
+        </div>
+        <div className="viewer-toolbar-actions">
+          <div className="viewer-tabs">
+            <button
+              type="button"
+              className={`viewer-tab ${mode === 'preview' ? 'active' : ''}`}
+              onClick={() => setMode('preview')}
+            >
+              {t('fileViewer.preview')}
+            </button>
+            <button
+              type="button"
+              className={`viewer-tab ${mode === 'source' ? 'active' : ''}`}
+              onClick={() => setMode('source')}
+            >
+              {t('fileViewer.source')}
+            </button>
+          </div>
+        </div>
+      </div>
+      <div className="viewer-body">
+        {mode === 'source' ? (
+          source === null
+            ? <div className="viewer-empty">{t('fileViewer.loading')}</div>
+            : <CodeWithLines text={source} />
+        ) : build.status === 'ready' ? (
+          <iframe
+            data-testid="dioxus-component-preview-frame"
+            title={file.name}
+            sandbox={HTML_PREVIEW_SANDBOX}
+            src={workspaceResourceUrl(build.previewUrl, workspaceContext)}
+            style={{ width: '100%', height: '100%', border: 0 }}
+          />
+        ) : build.status === 'error' ? (
+          <div className="viewer-empty">
+            <p>{build.message}</p>
+            {build.logs ? <CodeWithLines text={build.logs} /> : null}
+          </div>
+        ) : (
+          <div className="viewer-empty">{t('fileViewer.loading')}</div>
         )}
       </div>
     </div>
