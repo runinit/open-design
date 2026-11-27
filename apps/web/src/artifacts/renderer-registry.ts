@@ -4,7 +4,7 @@ import type { ArtifactManifest, ArtifactRendererId } from './types';
 import type { ProjectFile } from '../types';
 
 export interface ArtifactRendererContext {
-  file: ProjectFile;
+  file: Omit<ProjectFile, 'artifactManifest'> & { artifactManifest?: ArtifactManifest };
   isDeckHint: boolean;
 }
 
@@ -27,7 +27,7 @@ export interface ArtifactRenderMatch {
   manifest: ArtifactManifest;
 }
 
-function resolveManifest(file: ProjectFile): ArtifactManifest | null {
+function resolveManifest(file: ArtifactRendererContext['file']): ArtifactManifest | null {
   return file.artifactManifest ?? inferLegacyManifest({ entry: file.name });
 }
 
@@ -61,6 +61,15 @@ export const ReactComponentRenderer: ArtifactRenderer = {
     const manifest = resolveManifest(file);
     if (!manifest) return false;
     return manifest.kind === 'react-component' || manifest.renderer === 'react-component';
+  },
+};
+
+export const DioxusComponentRenderer: ArtifactRenderer = {
+  id: 'dioxus-component',
+  supportsStreaming: false,
+  canRender: ({ file }) => {
+    const manifest = resolveManifest(file);
+    return manifest?.kind === 'dioxus-component' || manifest?.renderer === 'dioxus-component';
   },
 };
 
@@ -100,6 +109,7 @@ export class RendererRegistry {
 }
 
 export const artifactRendererRegistry = new RendererRegistry([
+  DioxusComponentRenderer,
   ReactComponentRenderer,
   DeckHtmlRenderer,
   HtmlRenderer,

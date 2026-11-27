@@ -12,6 +12,17 @@ function validBase() {
 }
 
 describe('validateArtifactManifestInput', () => {
+  it('accepts explicit Dioxus component manifests', () => {
+    const manifest = {
+      kind: 'dioxus-component',
+      renderer: 'dioxus-component',
+      exports: ['rs', 'html', 'zip'],
+    };
+    expect(validateArtifactManifestInput(manifest, 'Card.rs')).toMatchObject({
+      ok: true, value: { ...manifest, entry: 'Card.rs' },
+    });
+  });
+
   it('rejects empty exports', () => {
     const res = validateArtifactManifestInput({ ...validBase(), exports: [] }, 'index.html');
     expect(res.ok).toBe(false);
@@ -81,6 +92,10 @@ describe('validateArtifactManifestInput', () => {
 });
 
 describe('inferLegacyManifest', () => {
+  it('leaves plain Rust files on the legacy file path', () => {
+    expect(inferLegacyManifest('lib.rs')).toBeNull();
+  });
+
   it('infers markdown manifest for .md files', () => {
     const out = inferLegacyManifest('README.md');
     expect(out?.kind).toBe('markdown-document');

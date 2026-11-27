@@ -11,6 +11,7 @@ const ALLOWED_KINDS: ReadonlySet<ArtifactKind> = new Set([
   'html',
   'deck',
   'react-component',
+  'dioxus-component',
   'markdown-document',
   'svg',
   'diagram',
@@ -22,6 +23,7 @@ const ALLOWED_RENDERERS: ReadonlySet<ArtifactRendererId> = new Set([
   'html',
   'deck-html',
   'react-component',
+  'dioxus-component',
   'markdown',
   'svg',
   'diagram',
@@ -34,6 +36,7 @@ const ALLOWED_EXPORTS: ReadonlySet<ArtifactExportKind> = new Set([
   'pdf',
   'zip',
   'jsx',
+  'rs',
   'md',
   'svg',
   'txt',
@@ -58,6 +61,7 @@ function inferKindFromEntry(entry: string): ArtifactKind | null {
 function exportsForKind(kind: ArtifactKind): ArtifactExportKind[] {
   if (kind === 'deck') return ['html', 'pdf', 'zip'];
   if (kind === 'react-component') return ['jsx', 'html', 'zip'];
+  if (kind === 'dioxus-component') return ['rs', 'html', 'zip'];
   if (kind === 'markdown-document') return ['md', 'html', 'pdf', 'zip'];
   if (kind === 'svg' || kind === 'diagram') return ['svg', 'zip'];
   if (kind === 'code-snippet') return ['txt', 'zip'];
