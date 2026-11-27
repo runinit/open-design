@@ -85,12 +85,18 @@ const SKIPLIST = new Set([
   '.parcel-cache',
   'dist',
   'build',
-  'target',
   'out',
   'coverage',
   '.vercel',
   '.vscode',
 ]);
+
+// `target/` is Cargo's build output directory, but a plain JS/TS repo may
+// legitimately own a `target/` folder. Only skip it when a root Cargo.toml
+// was found (see `cargo` in runCodeImport).
+function isSkippedDir(entryName: string, hasCargoManifest: boolean): boolean {
+  return SKIPLIST.has(entryName) || (entryName === 'target' && hasCargoManifest);
+}
 
 const LANG_EXT: Record<string, CodeImportFileEntry['language']> = {
   '.ts':   'ts',
@@ -168,7 +174,7 @@ export async function runCodeImport(opts: CodeImportRunOptions): Promise<CodeImp
         continue;
       }
       if (entry.isDirectory()) {
-        if (SKIPLIST.has(entry.name)) {
+        if (isSkippedDir(entry.name, cargo !== undefined)) {
           skipped.push({ path: rel, reason: 'directory-skiplist' });
           continue;
         }

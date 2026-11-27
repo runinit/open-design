@@ -8,6 +8,7 @@ import { listDesignSystems } from '../src/design-systems/index.js';
 import {
   extractRustColors,
   hslUnitToHex,
+  premultipliedRgbaBytesToHex,
   rgbBytesToHex,
   rgbUnitToHex,
   u32HexToRgbHex,
@@ -53,7 +54,7 @@ describe('extractRustColors', () => {
     ['iced', 'iced::color!(0x0f_17_2a)', '#0f172a'],
     ['egui', 'Color32::from_rgb(15u8, 23, 42)', '#0f172a'],
     ['egui', 'egui::Color32::from_rgba_unmultiplied(255, 128, 0, 200)', '#ff8000'],
-    ['egui', 'Color32::from_rgba_premultiplied(64, 32, 0, 128)', '#402000'],
+    ['egui', 'Color32::from_rgba_premultiplied(64, 32, 0, 128)', '#804000'],
     ['egui', 'Color32::from_hex("#3b82f6")', '#3b82f6'],
     ['egui', 'Color32::from_gray(128)', '#808080'],
     ['slint', 'Colors::rgb(30, 30, 46)', '#1e1e2e'],
@@ -126,6 +127,40 @@ describe('extractRustColors', () => {
       + 'pub const ACCENT: Rgba = rgb(0x533afd);';
     expect(extractRustColors(source)).toEqual([
       { name: 'ACCENT', hex: '#533afd', framework: 'gpui', line: 3 },
+    ]);
+  });
+
+  it('un-premultiplies premultiplied RGBA channels (P3-5)', () => {
+    // Stored as round(c * a / 255): 64/32/0 at a=128 invert to 128/64/0.
+    expect(premultipliedRgbaBytesToHex(64, 32, 0, 128)).toBe('#804000');
+    // Full alpha needs no rescaling; zero alpha carries no color.
+    expect(premultipliedRgbaBytesToHex(255, 128, 0, 255)).toBe('#ff8000');
+    expect(premultipliedRgbaBytesToHex(200, 100, 50, 0)).toBe('#000000');
+    expect(extractRustColors('Color32::from_rgba_premultiplied(255, 128, 0, 255)'))
+      .toEqual([{ name: '', hex: '#ff8000', framework: 'egui', line: 1 }]);
+    expect(extractRustColors('Color32::from_rgba_premultiplied(200, 100, 50, 0)'))
+      .toEqual([{ name: '', hex: '#000000', framework: 'egui', line: 1 }]);
+  });
+
+  it('rejects 8-hex literals in iced::color! (P3-5)', () => {
+    expect(extractRustColors('color!(0x0f172aff)')).toEqual([]);
+    expect(extractRustColors('iced::color!(0x0f172A_FF)')).toEqual([]);
+    expect(extractRustColors('color!(0x0f172a)'))
+      .toEqual([{ name: '', hex: '#0f172a', framework: 'iced', line: 1 }]);
+    expect(extractRustColors('iced::color!(0x0f_17_2a)'))
+      .toEqual([{ name: '', hex: '#0f172a', framework: 'iced', line: 1 }]);
+  });
+
+  it('resolves bindings on lines crowded with operators in linear time (P3-5)', () => {
+    const noise = 'let a = 1; '.repeat(20_000);
+    const source = noise + 'pub const ACCENT: Rgba = rgb(0x533afd);';
+    expect(extractRustColors(source)).toEqual([
+      { name: 'ACCENT', hex: '#533afd', framework: 'gpui', line: 1 },
+    ]);
+    const comparisons = 'x == y; f(a, b); m[key]: v; '.repeat(20_000)
+      + 'Theme { accent: Color32::from_rgb(99, 102, 241) }';
+    expect(extractRustColors(comparisons)).toEqual([
+      { name: 'accent', hex: '#6366f1', framework: 'egui', line: 1 },
     ]);
   });
 });

@@ -63,6 +63,19 @@ export function u32HexToRgbHex(hexLiteral: string): string | null {
   return digits?.length === 6 || digits?.length === 8 ? '#' + digits.slice(0, 6) : null;
 }
 
+/**
+ * Un-premultiply `Color32::from_rgba_premultiplied` bytes back to straight
+ * RGB. Channels are stored as `round(c * a / 255)`, so the inverse is
+ * `round(c * 255 / a)` clamped to a byte. A zero alpha carries no color
+ * information and maps to black; a full alpha needs no rescaling.
+ */
+export function premultipliedRgbaBytesToHex(r: number, g: number, b: number, a: number): string {
+  if (!(a > 0)) return rgbBytesToHex(0, 0, 0);
+  if (a >= 255) return rgbBytesToHex(r, g, b);
+  const unpremultiply = (channel: number): number => Math.min(255, Math.round((channel * 255) / a));
+  return rgbBytesToHex(unpremultiply(r), unpremultiply(g), unpremultiply(b));
+}
+
 function hashHexToRgbHex(literal: string): string | null {
   const digits = literal.slice(1).toLowerCase();
   if (digits.length === 6 || digits.length === 8) return '#' + digits.slice(0, 6);
@@ -105,16 +118,137 @@ function rgbArgs(args: string[], count: number, convert: typeof rgbUnitToHex): s
 
 type Binding = { name: string; slintProperty?: boolean };
 
+function skipSpacesBack(source: string, i: number): number {
+  while (i >= 0 && (source[i] === ' ' || source[i] === '\t')) i--;
+  return i;
+}
+
+function skipSpacesForward(source: string, j: number): number {
+  while (j < source.length && (source[j] === ' ' || source[j] === '\t')) j++;
+  return j;
+}
+
+/** Read an identifier (letters, digits, `_`, `-`) backward ending at `i`. */
+function readIdentBack(source: string, i: number): { name: string; next: number } {
+  const end = i;
+  while (i >= 0) {
+    const code = source.charCodeAt(i);
+    const ident = (code >= 48 && code <= 57) || (code >= 65 && code <= 90)
+      || code === 95 || (code >= 97 && code <= 122) || code === 45;
+    if (!ident) break;
+    i--;
+  }
+  return { name: source.slice(i + 1, end + 1), next: i };
+}
+
+/** Read an ASCII-word (letters, `_`) backward ending at `i`. */
+function readWordBack(source: string, i: number): { word: string; next: number } {
+  const end = i;
+  while (i >= 0) {
+    const code = source.charCodeAt(i);
+    if (!((code >= 65 && code <= 90) || code === 95 || (code >= 97 && code <= 122))) break;
+    i--;
+  }
+  return { word: source.slice(i + 1, end + 1), next: i };
+}
+
+function parseDeclarationAt(source: string, j: number): string | null {
+  j = skipSpacesForward(source, j);
+  if (source.startsWith('mut', j) && !/[\w]/.test(source[j + 3] ?? '')) {
+    j = skipSpacesForward(source, j + 3);
+  }
+  const first = source[j] ?? '';
+  if (!/[A-Za-z_]/.test(first)) return null;
+  let k = j + 1;
+  while (k < source.length && /[\w]/.test(source[k]!)) k++;
+  const name = source.slice(j, k);
+  k = skipSpacesForward(source, k);
+  if (source[k] === '=') return k === source.length - 1 ? name : null;
+  if (source[k] !== ':') return null;
+  // Typed declaration (`const NAME: Type =`): the old grammar allowed any
+  // `[^=;{}]+` type, so scan forward to the trailing `=` with the same bar.
+  const typeText = source.slice(k + 1, source.length - 1);
+  if (!typeText || /[=;{}]/.test(typeText)) return null;
+  return name;
+}
+
+/** Parse `const`/`static`/`let` NAME (`: Type`)? `=` ending at the window end. */
+function declarationName(source: string): string | null {
+  // Collect every whole-word keyword occurrence, latest first, so an earlier
+  // `let` in a dead statement cannot shadow the binding nearest the call.
+  const starts: number[] = [];
+  for (const keyword of ['const', 'static', 'let']) {
+    let from = source.length;
+    while (from >= 0) {
+      const at = source.lastIndexOf(keyword, from);
+      if (at < 0) break;
+      from = at - 1;
+      const before = at > 0 ? source[at - 1]! : '';
+      const after = at + keyword.length < source.length ? source[at + keyword.length]! : '';
+      if (/[\w]/.test(before) || /[\w]/.test(after)) continue;
+      starts.push(at + keyword.length);
+    }
+  }
+  starts.sort((a, b) => b - a);
+  for (const start of starts) {
+    const name = parseDeclarationAt(source, start);
+    if (name !== null) return name;
+  }
+  return null;
+}
+
+/** Parse `property <color|brush> NAME :` ending at the window end. */
+function slintPropertyName(source: string): string | null {
+  let i = skipSpacesBack(source, source.length - 2);
+  const ident = readIdentBack(source, i);
+  if (!/^[A-Za-z_][\w-]*$/.test(ident.name)) return null;
+  i = skipSpacesBack(source, ident.next);
+  if (source[i] !== '>') return null;
+  i = skipSpacesBack(source, i - 1);
+  const kind = readWordBack(source, i);
+  if (kind.word !== 'color' && kind.word !== 'brush') return null;
+  i = skipSpacesBack(source, kind.next);
+  if (source[i] !== '<') return null;
+  i = skipSpacesBack(source, i - 1);
+  const property = readWordBack(source, i);
+  if (property.word !== 'property') return null;
+  if (property.next >= 0 && /[\w]/.test(source[property.next]!)) return null;
+  return ident.name;
+}
+
+/** Parse a trailing `NAME :` field binding (struct literal or Slint element). */
+function fieldName(source: string): string {
+  const i = skipSpacesBack(source, source.length - 2);
+  const ident = readIdentBack(source, i);
+  if (!/^[A-Za-z_][\w-]*$/.test(ident.name)) return '';
+  // A `:` (the `::` path separator) directly before the name is not a field.
+  if (ident.next >= 0 && /[:\w-]/.test(source[ident.next]!)) return '';
+  return ident.name;
+}
+
 function bindingBefore(prefix: string): Binding {
-  // Start at const/static/let rather than scanning for leading modifiers. The
-  // caller supplies a bounded, same-line window even for typed declarations.
+  // Linear backward scan over the caller-bounded, same-line window: find a
+  // trailing `=`/`:` and walk back to the bound identifier. No nested
+  // quantifiers, so long modifier or annotation runs stay linear.
   const source = prefix.replace(/[\x60 \t]+$/, '');
-  const declaration = /\b(?:const|static|let)[ \t]+(?:mut[ \t]+)?([A-Za-z_]\w*)[ \t]*(?::[^=;{}]+)?=[ \t]*$/.exec(source);
-  if (declaration) return { name: declaration[1]! };
-  const property = /\bproperty[ \t]*<[ \t]*(?:color|brush)[ \t]*>[ \t]+([A-Za-z_][\w-]*)[ \t]*:[ \t]*$/.exec(source);
-  if (property) return { name: property[1]!, slintProperty: true };
-  const field = /(?<![\w:-])([A-Za-z_][\w-]*)[ \t]*:[ \t]*$/.exec(source);
-  return { name: field?.[1] ?? '' };
+  if (!source) return { name: '' };
+  const ender = source[source.length - 1]!;
+  if (ender !== '=' && ender !== ':') return { name: '' };
+  if (source.length > 1) {
+    const before = source[source.length - 2]!;
+    // `==`, `=>`, `>=`, `<=`, `!=`, `:=`, `::` never bind a color name.
+    if (ender === '=' && (before === '=' || before === '>' || before === '<' || before === '!' || before === ':')) {
+      return { name: '' };
+    }
+    if (ender === ':' && before === ':') return { name: '' };
+  }
+  if (ender === '=') {
+    const name = declarationName(source);
+    return { name: name ?? '' };
+  }
+  const property = slintPropertyName(source);
+  if (property !== null) return { name: property, slintProperty: true };
+  return { name: fieldName(source) };
 }
 
 function parseCall(
@@ -139,7 +273,10 @@ function parseCall(
     }
   } else if (call.icedMacro) {
     framework = 'iced';
-    hex = args.length === 1 ? u32HexToRgbHex(args[0]!) : null;
+    // `iced::color!` only accepts 6-hex RGB literals (0xRRGGBB). An 8-hex
+    // literal (0xRRGGBBAA) is a compile error upstream, so never claim it.
+    const digits = args.length === 1 ? packedHexDigits(args[0]!) : undefined;
+    hex = digits?.length === 6 ? '#' + digits : null;
   } else if (call.iced) {
     framework = 'iced';
     hex = rgbArgs(
@@ -155,6 +292,9 @@ function parseCall(
     } else if (call.egui === 'from_gray') {
       const gray = numericArgs(args, 1)?.[0];
       hex = gray === undefined ? null : rgbBytesToHex(gray, gray, gray);
+    } else if (call.egui === 'from_rgba_premultiplied') {
+      const values = numericArgs(args, 4);
+      hex = values ? premultipliedRgbaBytesToHex(values[0]!, values[1]!, values[2]!, values[3]!) : null;
     } else {
       hex = rgbArgs(args, call.egui === 'from_rgb' ? 3 : 4, rgbBytesToHex);
     }

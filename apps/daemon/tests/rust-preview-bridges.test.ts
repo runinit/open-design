@@ -8,6 +8,7 @@ import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { AuthorizeProjectRequest } from '../src/collab/project-request-authority.js';
 import { sendApiError } from '../src/http/api-errors.js';
+import { requireLocalDaemonRequest } from '../src/http/local-daemon-request.js';
 import { registerRustPreviewBridgeRoutes } from '../src/routes/rust-preview-bridges.js';
 import { registerTerminalRoutes, type RegisterTerminalRoutesDeps } from '../src/routes/terminal.js';
 import {
@@ -156,12 +157,49 @@ describe('native Rust snapshot store', () => {
     await fs.symlink(path.join(projectDir, 'outside'), path.join(projectDir, '.od'), 'dir');
     const spawnFn = vi.fn();
     expect(await readNativeRustSnapshot(projectDir, 'secret.png')).toBeNull();
-    expect(await captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, spawnFn })).toMatchObject({ code: 'SNAPSHOT_FAILED' });
+    expect(await captureNativeRustPreviewSnapshot(projectDir, {
+      ...CAPTURE, daemonAllowNativeSnapshot: true, spawnFn,
+    })).toMatchObject({ code: 'SNAPSHOT_FAILED' });
     expect(spawnFn).not.toHaveBeenCalled();
   });
 });
 
 describe('native Rust snapshot capture', () => {
+  it('rejects a body-flag opt-in without daemon-side opt-in (P1-1)', async () => {
+    const spawnFn = vi.fn();
+    // allowNativeSnapshot: true alone must never enable capture.
+    expect(await captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, spawnFn }))
+      .toMatchObject({ ok: false, code: 'SNAPSHOT_DISABLED' });
+    expect(await captureNativeRustPreviewSnapshot(projectDir, {
+      mode: 'example', target: 'demo', outputName: 'card.png', spawnFn,
+    })).toMatchObject({ ok: false, code: 'SNAPSHOT_DISABLED' });
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(await fs.readdir(projectDir)).toEqual([]);
+  });
+
+  it('passes a scrubbed allowlisted environment to the cargo child (P2-1)', async () => {
+    vi.stubEnv('OD_API_TOKEN', 'daemon-secret');
+    vi.stubEnv('OPENAI_API_KEY', 'sk-secret');
+    vi.stubEnv('ANTHROPIC_API_KEY', 'sk-ant-secret');
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-secret');
+    vi.stubEnv('PATH', '/usr/bin');
+    const spawnFn = spawnPng();
+    expect(await captureNativeRustPreviewSnapshot(projectDir, {
+      ...CAPTURE, daemonAllowNativeSnapshot: true, spawnFn,
+    })).toMatchObject({ ok: true });
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    const env = spawnFn.mock.calls[0]![2].env!;
+    expect(env.OD_SNAPSHOT_OUT).toMatch(/card\.png$/);
+    expect(env.PATH).toBe('/usr/bin');
+    expect(env.OD_API_TOKEN).toBeUndefined();
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.GEMINI_API_KEY).toBeUndefined();
+    for (const key of Object.keys(env)) {
+      expect(key).not.toMatch(/token|secret|api[_-]?key/i);
+    }
+  });
+
   it('disabled by default, even before other snapshot writes', async () => {
     const spawnFn = vi.fn();
     expect(await captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, allowNativeSnapshot: false, spawnFn }))
@@ -183,7 +221,10 @@ describe('native Rust snapshot capture', () => {
   it('passes fixed example args and publishes the verified PNG and enriched index', async () => {
     await writeProjectFile('Cargo.toml', '[dependencies]\ngpui = "*"\n');
     const spawnFn = spawnPng();
-    const result = await captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, label: 'Dashboard', spawnFn });
+    const daemonAllowNativeSnapshot = true;
+    const result = await captureNativeRustPreviewSnapshot(projectDir, {
+      ...CAPTURE, label: 'Dashboard', daemonAllowNativeSnapshot, spawnFn,
+    });
     expect(result).toMatchObject({ ok: true, durationMs: expect.any(Number), logs: 'renderer output', snapshot: {
       name: 'card.png', label: 'Dashboard', framework: 'gpui', width: 1, height: 1, sizeBytes: PNG.length,
     } });
@@ -201,18 +242,23 @@ describe('native Rust snapshot capture', () => {
     vi.stubEnv('OD_ENABLE_NATIVE_RUST_SNAPSHOT', '1');
     const spawnFn = spawnPng();
     expect(await captureNativeRustPreviewSnapshot(projectDir, {
-      mode: 'test', target: 'ui::tests::render_card', outputName: 'test.png', spawnFn,
+      mode: 'test', target: 'ui::tests::render_card', outputName: 'test.png',
+      allowNativeSnapshot: true, spawnFn,
     })).toMatchObject({ ok: true });
     expect(spawnFn).toHaveBeenCalledWith('cargo', ['test', '--quiet', 'ui::tests::render_card', '--', '--exact'],
       expect.objectContaining({ shell: false, env: expect.objectContaining({ OD_SNAPSHOT_OUT: expect.stringMatching(/test\.png$/) }) }));
   });
 
   it.each([true, false])('rejects a new invalid or absent PNG without replacing the last good capture (writes file: %s)', async (writeGarbage) => {
-    expect(await captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, spawnFn: spawnPng() })).toMatchObject({ ok: true });
+    expect(await captureNativeRustPreviewSnapshot(projectDir, {
+      ...CAPTURE, daemonAllowNativeSnapshot: true, spawnFn: spawnPng(),
+    })).toMatchObject({ ok: true });
     const before = await fs.readFile(path.join(previews(), 'index.json'));
-    const result = await captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, spawnFn: spawnWriting(async (output) => {
-      if (writeGarbage) await fs.writeFile(output, 'not a PNG');
-    }) });
+    const result = await captureNativeRustPreviewSnapshot(projectDir, {
+      ...CAPTURE, daemonAllowNativeSnapshot: true, spawnFn: spawnWriting(async (output) => {
+        if (writeGarbage) await fs.writeFile(output, 'not a PNG');
+      }),
+    });
     expect(result).toMatchObject({ ok: false, code: 'INVALID_SNAPSHOT' });
     expect(await fs.readFile(path.join(previews(), 'card.png'))).toEqual(PNG);
     expect(await fs.readFile(path.join(previews(), 'index.json'))).toEqual(before);
@@ -221,7 +267,9 @@ describe('native Rust snapshot capture', () => {
   it('publishes both index rows for concurrent captures', async () => {
     const spawnFn = spawnPng();
     const results = await Promise.all(['one.png', 'two.png'].map((outputName) =>
-      captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, outputName, spawnFn })));
+      captureNativeRustPreviewSnapshot(projectDir, {
+        ...CAPTURE, outputName, daemonAllowNativeSnapshot: true, spawnFn,
+      })));
     expect(results.map(({ ok }) => ok)).toEqual([true, true]);
     expect(JSON.parse(await fs.readFile(path.join(previews(), 'index.json'), 'utf8')).snapshots)
       .toEqual(expect.arrayContaining(results.flatMap((result) => result.ok ? [result.snapshot] : [])));
@@ -236,7 +284,9 @@ describe('native Rust snapshot capture', () => {
       );
       return child;
     };
-    expect(await captureNativeRustPreviewSnapshot(projectDir, { ...CAPTURE, spawnFn })).toMatchObject({
+    expect(await captureNativeRustPreviewSnapshot(projectDir, {
+      ...CAPTURE, daemonAllowNativeSnapshot: true, spawnFn,
+    })).toMatchObject({
       ok: false, code: 'SNAPSHOT_FAILED', message: expect.stringContaining('code 1'),
     });
     expect(await fs.readdir(previews())).toEqual([]);
@@ -249,7 +299,8 @@ describe('native Rust snapshot capture', () => {
     let notifyStarted!: () => void;
     const started = new Promise<void>((resolve) => { notifyStarted = resolve; });
     const run = captureNativeRustPreviewSnapshot(projectDir, {
-      ...CAPTURE, timeoutMs: 100, spawnFn: () => { notifyStarted(); return child; },
+      ...CAPTURE, timeoutMs: 100, daemonAllowNativeSnapshot: true,
+      spawnFn: () => { notifyStarted(); return child; },
     });
     await started;
     await vi.advanceTimersByTimeAsync(99);
@@ -265,7 +316,8 @@ describe('native Rust snapshot capture', () => {
     const child = new ChildProcess();
     const kill = vi.spyOn(child, 'kill').mockReturnValue(true);
     const run = await captureNativeRustPreviewSnapshot(projectDir, {
-      ...CAPTURE, signal: controller.signal, spawnFn: () => { queueMicrotask(() => controller.abort()); return child; },
+      ...CAPTURE, signal: controller.signal, daemonAllowNativeSnapshot: true,
+      spawnFn: () => { queueMicrotask(() => controller.abort()); return child; },
     });
     expect(run).toMatchObject({ ok: false, code: 'SNAPSHOT_FAILED', message: expect.stringContaining('cancelled') });
     expect(kill).toHaveBeenCalledWith('SIGKILL');
@@ -279,7 +331,7 @@ async function routeFixture(run: (url: string, services: {
   authorize: Mock<AuthorizeProjectRequest>;
   spawnFn: ReturnType<typeof spawnPng>;
   createTerminal: Mock<TerminalCreate>;
-}) => Promise<void>) {
+}) => Promise<void>, overrides?: { daemonAllowNativeSnapshot?: boolean }) {
   const app = express();
   app.use(express.json());
   const spawnFn = spawnPng();
@@ -296,7 +348,13 @@ async function routeFixture(run: (url: string, services: {
     projectFiles: { resolveProjectDir: () => projectDir },
     authorizeProjectRequest: authorize,
   };
-  registerRustPreviewBridgeRoutes(app, { ...deps, captureOptions: { spawnFn } });
+  registerRustPreviewBridgeRoutes(app, {
+    ...deps,
+    captureOptions: {
+      spawnFn,
+      daemonAllowNativeSnapshot: overrides?.daemonAllowNativeSnapshot ?? true,
+    },
+  });
   registerTerminalRoutes(app, { ...deps, terminals } as unknown as RegisterTerminalRoutesDeps);
   const server = app.listen(0, '127.0.0.1');
   try {
@@ -357,6 +415,74 @@ describe('Rust preview HTTP routes', () => {
       expect(spawnFn).toHaveBeenCalledTimes(1);
       expect(authorize).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'p1', { mode: 'write', capability: 'writeFiles' });
     });
+  });
+
+  it('rejects a body-flag opt-in without daemon-side opt-in (P1-1)', async () => {
+    await routeFixture(async (url, { authorize, spawnFn }) => {
+      const disabled = await post(`${url}/p1/rust-previews/snapshots/capture`, CAPTURE);
+      expect(disabled.status).toBe(403);
+      expect(await disabled.json()).toMatchObject({ error: { code: 'SNAPSHOT_DISABLED' } });
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(authorize).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'p1', {
+        mode: 'write', capability: 'writeFiles',
+      });
+    }, { daemonAllowNativeSnapshot: false });
+  });
+
+  it('requires a loopback daemon caller on the capture route (P1-2)', async () => {
+    // The capture route must sit behind requireLocalDaemonRequest: a
+    // non-loopback peer is rejected before project authority runs.
+    const app = express();
+    app.use(express.json());
+    const authorize = vi.fn<AuthorizeProjectRequest>(async () => true);
+    registerRustPreviewBridgeRoutes(app, {
+      db: {},
+      http: { sendApiError },
+      paths: { PROJECTS_DIR: projectDir },
+      projectStore: { getProject: () => ({ id: 'p1', metadata: null }) },
+      projectFiles: { resolveProjectDir: () => projectDir },
+      authorizeProjectRequest: authorize,
+      captureOptions: { spawnFn: spawnPng(), daemonAllowNativeSnapshot: true },
+    });
+    const stack = (app as unknown as { router?: { stack?: Array<{
+      route?: { path?: string; stack?: Array<{ handle?: unknown }> };
+    }> } }).router?.stack ?? [];
+    const capture = stack.find((layer) =>
+      layer.route?.path === '/api/projects/:id/rust-previews/snapshots/capture');
+    expect(capture, 'capture route must be registered').toBeDefined();
+    expect(capture!.route!.stack!.map((handler) => handler.handle))
+      .toContain(requireLocalDaemonRequest);
+
+    for (const remoteAddress of ['203.0.113.7', '192.168.1.20', '::ffff:203.0.113.7']) {
+      const next = vi.fn();
+      const statuses: number[] = [];
+      const bodies: unknown[] = [];
+      const req = {
+        socket: { remoteAddress },
+        get: (header: string) => header.toLowerCase() === 'host' ? '127.0.0.1:1' : undefined,
+      };
+      const res = {
+        req,
+        status: (status: number) => { statuses.push(status); return res; },
+        json: (body: unknown) => { bodies.push(body); return res; },
+      };
+      requireLocalDaemonRequest(req as never, res as never, next);
+      expect(next, remoteAddress).not.toHaveBeenCalled();
+      expect(statuses, remoteAddress).toEqual([403]);
+      expect(bodies, remoteAddress).toMatchObject([{ error: { code: 'FORBIDDEN' } }]);
+    }
+    {
+      const next = vi.fn();
+      const req = {
+        socket: { remoteAddress: '127.0.0.1' },
+        get: (header: string) => header.toLowerCase() === 'host' ? '127.0.0.1:1' : undefined,
+      };
+      const headers: Record<string, string> = {};
+      const res = { req, setHeader: (k: string, v: string) => { headers[k] = v; } };
+      requireLocalDaemonRequest(req as never, res as never, next);
+      expect(next).toHaveBeenCalledTimes(1);
+    }
+    expect(authorize).not.toHaveBeenCalled();
   });
 
   it('validates terminal presets before forwarding only the controlled launch fields', async () => {

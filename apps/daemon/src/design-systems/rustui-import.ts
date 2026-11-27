@@ -33,7 +33,15 @@ export type RustUiFetch = (
 export type RustUiDesignSystemImportOptions = Pick<
   LocalDesignSystemImportOptions,
   'craftApplies' | 'importMode' | 'name' | 'now' | 'reservedIds'
-> & { fetchImpl?: RustUiFetch };
+> & {
+  fetchImpl?: RustUiFetch;
+  /**
+   * Refuse loopback registry fetches aimed at this port (the daemon's own
+   * HTTP server). Set by the route layer from the resolved listen port so
+   * loopback imports cannot read the daemon's own GET API.
+   */
+  forbiddenLoopbackPort?: number;
+};
 
 type RegistryDocument = Record<string, unknown>;
 type ResolvedKit = {
@@ -87,7 +95,8 @@ export async function importRustUiDesignSystemProject(
   const parsed = parseRustUiReference(reference);
   const directUrl = parsed.kind === 'url' ? new URL(parsed.url) : undefined;
   const fetchText = withFetchBudget(options.fetchImpl ?? defaultFetch,
-    directUrl && isLoopbackHost(directUrl.hostname) ? directUrl.origin : undefined);
+    directUrl && isLoopbackHost(directUrl.hostname) ? directUrl.origin : undefined,
+    options.forbiddenLoopbackPort);
   const kit = await resolveKit(parsed, fetchText);
   const now = options.now ?? new Date();
   const displayName = cleanText(kit.item.title) ?? kit.itemName.replace(/[-_]+/g, ' ');
@@ -342,13 +351,17 @@ function isSegment(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z0-9_][a-z0-9_.-]{0,127}$/i.test(value) && !value.endsWith('.');
 }
 
-function withFetchBudget(fetchImpl: RustUiFetch, loopbackOrigin?: string): FetchText {
+function withFetchBudget(fetchImpl: RustUiFetch, loopbackOrigin?: string, forbiddenLoopbackPort?: number): FetchText {
   const deadline = performance.now() + OVERALL_TIMEOUT_MS;
   let requests = 0;
   return async (url, limit, allowMissing) => {
     const safeUrl = parseFetchableUrl(url.href);
     if (isLoopbackHost(safeUrl.hostname) && safeUrl.origin !== loopbackOrigin) {
       throw badRequest('a registry may not fetch a different loopback origin');
+    }
+    if (forbiddenLoopbackPort !== undefined && isLoopbackHost(safeUrl.hostname)
+        && safeUrl.port === String(forbiddenLoopbackPort)) {
+      throw badRequest('a registry may not fetch the daemon loopback port');
     }
     const remaining = deadline - performance.now();
     if (remaining <= 0) throw badRequest('Rust UI import exceeded its overall time budget');
@@ -463,21 +476,39 @@ function parseFetchableUrl(raw: string, base?: URL): URL {
   return url;
 }
 
-// Validate the exact address passed on to the socket, not a separate DNS
-// preflight. The only local hostname admitted here is explicitly selected by
-// the caller, and it must resolve to loopback.
-const validatingLookup: LookupFunction = (hostname, options, callback) => {
-  lookup(hostname, { ...options, all: true }, (err, addresses) => {
-    if (err) return callback(err, '', 0);
-    const permitted = hostname === 'localhost' ? isLoopbackHost : isPublicIp;
-    const first = addresses[0];
-    if (!first || addresses.some(({ address }) => !permitted(address))) {
-      return callback(new Error('Rust UI registry host resolved to a prohibited address'), '', 0);
-    }
-    if (options.all) return callback(null, addresses);
-    return callback(null, first.address, first.family);
-  });
-};
+/**
+ * DNS-level SSRF gate: every address a registry hostname resolves to must be
+ * permitted. `localhost` may only resolve to loopback; any other hostname
+ * must resolve exclusively to public IPs (no private IPv4, IPv4-mapped IPv6,
+ * ULA/link-local, documentation, or multicast ranges).
+ */
+export function registryAddressesAllowed(
+  hostname: string,
+  addresses: ReadonlyArray<{ address: string }>,
+): boolean {
+  if (addresses.length === 0) return false;
+  const permitted = hostname === 'localhost' ? isLoopbackHost : isPublicIp;
+  return addresses.every(({ address }) => permitted(address));
+}
+
+export function createValidatingLookup(dnsLookup: typeof lookup = lookup): LookupFunction {
+  // Validate the exact address passed on to the socket, not a separate DNS
+  // preflight. The only local hostname admitted here is explicitly selected by
+  // the caller, and it must resolve to loopback.
+  const validatingLookup: LookupFunction = (hostname, options, callback) => {
+    dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
+      if (err) return callback(err, '', 0);
+      if (!registryAddressesAllowed(hostname, addresses)) {
+        return callback(new Error('Rust UI registry host resolved to a prohibited address'), '', 0);
+      }
+      const first = addresses[0]!;
+      if (options.all) return callback(null, addresses);
+      return callback(null, first.address, first.family);
+    });
+  };
+  return validatingLookup;
+}
+const validatingLookup = createValidatingLookup();
 const dispatcher = new Agent({ connect: { lookup: validatingLookup } });
 
 const defaultFetch: RustUiFetch = (url, init) => {
