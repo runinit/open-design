@@ -304,8 +304,10 @@ describe('Rust UI design-system import', () => {
     const db = openDatabase(path.join(root, 'projects'), { dataDir });
     const server = createServer(app);
     const getPort = () => (server.address() as { port: number }).port;
+    let activePreviewPorts: number[] = [];
     registerStaticResourceRoutes(app, {
       db,
+      getDevPreviewActivePorts: () => activePreviewPorts,
       paths: {
         PROJECT_ROOT: root, RUNTIME_DATA_DIR: dataDir, USER_DESIGN_SYSTEMS_DIR: output,
       } as RegisterStaticResourceRoutesDeps['paths'],
@@ -333,6 +335,14 @@ describe('Rust UI design-system import', () => {
       expect(daemonFixture).not.toHaveBeenCalled();
       const registryPort = (registryServer.address() as { port: number }).port;
       const reference = `http://127.0.0.1:${registryPort}/registry-fixture.json`;
+      activePreviewPorts = [registryPort];
+      const activePreview = await fetch(daemonUrl + '/api/design-systems/import/rust-ui', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reference }),
+      });
+      expect(activePreview.status).toBe(400);
+      expect(await activePreview.json()).toMatchObject({ code: 'BAD_REQUEST' });
+      expect(registryFixture).not.toHaveBeenCalled();
+      activePreviewPorts = [];
       const blocked = await fetch(daemonUrl + '/api/design-systems/import/rust-ui', {
         method: 'POST',
         headers: { Origin: 'https://other.example', 'Content-Type': 'application/json' },

@@ -102,6 +102,7 @@ export interface RegisterStaticResourceRoutesDeps extends RouteDeps<'db' | 'http
   /** Team-resource copy red-line (D3). When present, a frozen team skill cannot
    *  be edit-shadowed into a personal editable copy. Omit to skip (no-op). */
   teamResources?: TeamResourceStateProvider;
+  getDevPreviewActivePorts?: () => Iterable<number>;
 }
 
 export function registerAtomRoutes(app: Express, ctx: RegisterAtomRoutesDeps) {
@@ -1434,7 +1435,10 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
           ...(importMode ? { importMode } : {}),
           ...(craftApplies ? { craftApplies } : {}),
           reservedIds: reservedDesignSystemDirIds(before),
-          ...(isRustUi ? { forbiddenLoopbackPorts: rustUiForbiddenLoopbackPorts(resolvedPortRef.current) } : {}),
+          ...(isRustUi ? { forbiddenLoopbackPorts: new Set([
+            ...rustUiForbiddenLoopbackPorts(resolvedPortRef.current),
+            ...(ctx.getDevPreviewActivePorts?.() ?? []),
+          ]) } : {}),
         },
       );
       await claimImportedDesignSystem(result.id, workspaceContext);

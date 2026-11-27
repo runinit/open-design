@@ -9,7 +9,7 @@ import {
 } from '../dev-preview-proxy.js';
 import { sendApiError } from '../http/api-errors.js';
 import { requireLocalDaemonRequest } from '../http/local-daemon-request.js';
-import { projectPoweredPreviewOriginDecision } from '../http/powered-preview-origin.js';
+import { projectPoweredPreviewHostname, projectPoweredPreviewOriginDecision } from '../http/powered-preview-origin.js';
 import {
   hasExplicitWorkspaceHeaders, mintPreviewPathScope, parsePreviewPathScopeSegment, resolvePreviewPathScope,
   withPreviewPathScopeHeaders,
@@ -115,6 +115,34 @@ function previewDecision(req: IncomingMessage, path: string, deps: DevPreviewUpg
   return projectPoweredPreviewOriginDecision({ method: req.method ?? '', path, headers: req.headers }, deps.getDaemonPort());
 }
 
+function refererScope(req: IncomingMessage, target: AppTarget, port: number | null | undefined, signal: AbortSignal | undefined) {
+  if (!port || !signal || signal.aborted || target.scopeSegment || hasExplicitWorkspaceHeaders(req.headers)) return null;
+  const params = new URLSearchParams(target.query);
+  if ([...WORKSPACE_QUERY_PARAMS].some((key) => params.has(key))) return null;
+  const referer = req.headers.referer;
+  if (typeof referer !== 'string') return null;
+  const url = URL.parse(referer);
+  const expectedOrigin = new URL(`http://${projectPoweredPreviewHostname(target.projectId)}:${port}`).origin;
+  if (!url || url.origin !== expectedOrigin || url.username || url.password) return null;
+  const source = parseAppRequest(url.pathname);
+  if (!source || source.projectId !== target.projectId || source.needsSlash || !source.scopeSegment) return null;
+  const scope = resolvePreviewPathScope('dev-preview', target.projectId, parsePreviewPathScopeSegment(source.scopeSegment));
+  return scope?.signal === signal ? { scope, segment: source.scopeSegment } : null;
+}
+
+/** For the optional daemon-wide API-token gate. The route still checks project authority. */
+export function hasDevPreviewRefererScope(
+  req: IncomingMessage & { originalUrl?: string },
+  deps: Pick<DevPreviewUpgradeHandlerDeps, 'getDaemonPort' | 'devPreviewProxy'>,
+): boolean {
+  const target = parseAppRequest(req.originalUrl ?? req.url ?? '');
+  const port = deps.getDaemonPort();
+  if (!target || projectPoweredPreviewOriginDecision({ method: req.method ?? '', path: target.path, headers: req.headers }, port) !== 'allow') {
+    return false;
+  }
+  return refererScope(req, target, port, deps.devPreviewProxy.getRunningSession(target.projectId)?.signal) !== null;
+}
+
 export function registerDevPreviewRoutes(app: Express, deps: RegisterDevPreviewRoutesDeps): void {
   const { devPreviewProxy, getProjectDir, authorizeProjectRequest, applyPreviewBridge } = deps;
 
@@ -186,12 +214,16 @@ export function registerDevPreviewRoutes(app: Express, deps: RegisterDevPreviewR
     if (getProjectDir(target.projectId) === null) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
     const session = devPreviewProxy.getRunningSession(target.projectId);
     if (target.scopeSegment && decision !== 'allow') return rejectPreviewOrigin(res);
-    const scopedReq = scopedReadRequest(req, target, session?.signal);
+    // Wasm runtimes may request an app asset without the scope prefix. Only
+    // recover identity from a scoped document on this exact powered origin.
+    const inherited = decision === 'allow' ? refererScope(req, target, deps.getDaemonPort(), session?.signal) : null;
+    const scopedReq = inherited ? withPreviewPathScopeHeaders(req, inherited.scope) : scopedReadRequest(req, target, session?.signal);
     if (scopedReq === 'forbidden') return sendApiError(res, 403, 'FORBIDDEN', 'Dev preview scope is invalid or expired');
     if (!await authorizeProjectRequest(scopedReq, res, target.projectId, NAVIGATION_READ)) return;
     if (!session || session.signal.aborted) return sendApiError(res, 409, 'CONFLICT', 'dev preview is not running');
-    const publicBasePath = session.proxyBasePath + (target.scopeSegment ? target.scopeSegment + '/' : '');
-    if (req.method === 'GET' && decision === 'allow' && !target.scopeSegment && !hasExplicitWorkspaceHeaders(req.headers)) {
+    const scopeSegment = target.scopeSegment ?? inherited?.segment;
+    const publicBasePath = session.proxyBasePath + (scopeSegment ? scopeSegment + '/' : '');
+    if (req.method === 'GET' && decision === 'allow' && !scopeSegment && !hasExplicitWorkspaceHeaders(req.headers)) {
       // The authorized navigation that carried the workspace identity mints a
       // session-bound path scope and moves the document under it; relative
       // and rebased sub-resources (HTTP and WebSocket) then inherit it.

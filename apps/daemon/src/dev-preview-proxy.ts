@@ -308,7 +308,10 @@ export async function reapLeftoverDevPreviewProcesses(runtimeDataDir: string): P
         if (isProcessAlive(pid) || isProcessGroupAlive(pgid)) throw new Error('Unverifiable leftover dev preview group ' + pid);
       } else if (identity.startedAtMs === null) {
         throw new Error('Unverifiable leftover dev preview process ' + pid);
-      } else if (identity.startedAtMs === startedAtMs && identity.processGroupId === pgid) {
+      } else if (identity.startedAtMs !== startedAtMs) {
+        // ps reported a different process at this PID. Drop only the record.
+        return rm(file, { force: true });
+      } else if (identity.processGroupId === pgid) {
         const options = { termGraceMs: DEFAULT_GRACE_MS, killGraceMs: KILL_GRACE_MS };
         if (pgid !== null) {
           const { survived } = await terminateProcessGroup(pgid, options);
@@ -318,6 +321,8 @@ export async function reapLeftoverDevPreviewProcesses(runtimeDataDir: string): P
           const { remainingPids } = await stopProcesses(tree.map((entry) => entry.pid), options);
           if (remainingPids.length) throw new Error('Leftover dev preview process tree survived: ' + pid);
         }
+      } else if (isProcessAlive(pid) || isProcessGroupAlive(pgid)) {
+        throw new Error('Unverifiable leftover dev preview group ' + pid);
       }
       await rm(file, { force: true });
     }));
@@ -331,6 +336,8 @@ export interface DevPreviewProxyService {
   stop(projectId: string): Promise<void>;
   status(projectId: string, projectDir: string): Promise<DevPreviewStatusResponse>;
   getRunningSession(projectId: string): DevPreviewProxyTarget | null;
+  /** Upstream ports reserved by previews until termination is confirmed. */
+  activePorts(): number[];
   shutdownActive(options?: { graceMs?: number }): Promise<void>;
 }
 
@@ -536,6 +543,7 @@ export function createDevPreviewProxyService({
       const session = sessions.get(projectId);
       return { active: !!session && !session.controller.signal.aborted, detectedTemplate, session: session ? snapshot(session) : null };
     },
+    activePorts: () => [...reservedPorts],
     getRunningSession(projectId) {
       const session = sessions.get(projectId);
       if (closing || !session || session.info.status !== 'running' || session.controller.signal.aborted) return null;

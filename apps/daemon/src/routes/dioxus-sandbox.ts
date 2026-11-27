@@ -102,6 +102,10 @@ function setPoweredPreviewHeaders(res: Response): void {
   else res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
 }
 
+function pinnedBundleUrl(projectId: string, bundleId: string): string {
+  return `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox/preview/${bundleId}/index.html`;
+}
+
 export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSandboxRoutesDeps): void {
   const { RUNTIME_DATA_DIR: runtimeDataDir, PROJECTS_DIR } = deps.paths;
   const sandboxDir = resolveDioxusSandboxDir(runtimeDataDir);
@@ -112,6 +116,24 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
   app.get('/api/dioxus-sandbox/status', requireLocalDaemonRequest, async (_req, res) => {
     const status = await getDioxusSandboxStatus(runtimeDataDir, deps.buildOptions);
     res.json(status);
+  });
+
+  app.get('/api/projects/:id/dioxus-sandbox/latest', async (req, res) => {
+    const projectId = req.params.id;
+    if (!getProject(deps.db, projectId)) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
+    if (!await authorizeProjectRequest(req, res, projectId, { mode: 'read' })) return;
+    res.setHeader('Cache-Control', 'no-store');
+    const bundle = await getDioxusSandboxPreviewDir(runtimeDataDir, projectId);
+    if (bundle) {
+      const [realSandbox, realBundle, index] = await Promise.all([
+        fs.realpath(sandboxDir), fs.realpath(bundle), fs.lstat(path.join(bundle, 'index.html')),
+      ]).catch(() => []);
+      if (realSandbox && realBundle && index?.isFile() && pathContains(realSandbox, realBundle)) {
+        const bundleId = path.basename(bundle);
+        return res.json({ available: true, bundleId, previewUrl: pinnedBundleUrl(projectId, bundleId) });
+      }
+    }
+    return res.json({ available: false });
   });
 
   // This is a local toolchain action, not permission for a remote workspace
@@ -185,7 +207,7 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
     // P3-3: pin the preview URL to the immutable bundle so an in-flight
     // rebuild cannot swap the bytes out from under a loaded iframe.
     const previewPath = result.bundleId
-      ? `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox/preview/${result.bundleId}/index.html`
+      ? pinnedBundleUrl(projectId, result.bundleId)
       : `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox/preview/index.html`;
     return res.json({
       ok: true,

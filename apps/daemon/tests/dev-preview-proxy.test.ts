@@ -16,8 +16,9 @@ import {
   reapLeftoverDevPreviewProcesses, rewriteProxiedDevPreviewHtml,
 } from '../src/dev-preview-proxy.js';
 import { projectPoweredPreviewHostname } from '../src/http/powered-preview-origin.js';
+import { mintPreviewPathScope } from '../src/http/preview-path-scope.js';
 import {
-  createDevPreviewUpgradeHandler, registerDevPreviewRoutes, rejectUnclaimedUpgrade, skipDevPreviewAppBodies,
+  createDevPreviewUpgradeHandler, hasDevPreviewRefererScope, registerDevPreviewRoutes, rejectUnclaimedUpgrade, skipDevPreviewAppBodies,
 } from '../src/routes/dev-preview.js';
 
 const projectId = 'p1';
@@ -357,9 +358,14 @@ describe('dev preview process lifecycle', () => {
     const child = new MockChild();
     const spawnFn = vi.fn((_bin: string, _args: string[], _options: SpawnOptions) => child.asChild());
     const allocatePortFn = vi.fn().mockResolvedValueOnce(6301).mockResolvedValueOnce(6301).mockResolvedValueOnce(6302);
-    const service = createDevPreviewProxyService({ spawnFn, allocatePortFn, readinessCheckFn: async () => {} });
+    let markReady!: () => void;
+    const service = createDevPreviewProxyService({ spawnFn, allocatePortFn,
+      readinessCheckFn: () => new Promise<void>((resolve) => { markReady = resolve; }) });
     try {
       await service.start({ projectId, projectDir, template: 'leptos' });
+      expect(service.getRunningSession(projectId)).toBeNull();
+      expect(service.activePorts()).toEqual([6301, 6302]);
+      markReady();
       expect(spawnFn).toHaveBeenCalledExactlyOnceWith('cargo', ['leptos', 'watch'], expect.objectContaining({
         env: expect.objectContaining({ CARGO_HOME: '/test-cargo-home',
           LEPTOS_SITE_ADDR: '127.0.0.1:6301', LEPTOS_RELOAD_PORT: '6302' }),
@@ -371,9 +377,11 @@ describe('dev preview process lifecycle', () => {
       expect(state.session).not.toHaveProperty('upstreamPort');
       expect(state.session?.recentLogs.at(-1)).toBe('Listening on 127.0.0.1:[preview port]; reloading on [preview port]');
       expect(service.getRunningSession(projectId)).toMatchObject({ upstreamPort: 6301, reloadPort: 6302 });
+      expect(service.activePorts()).toEqual([6301, 6302]);
     } finally {
       await service.shutdownActive();
     }
+    expect(service.activePorts()).toEqual([]);
   });
 
   it.skipIf(process.platform === 'win32')('persists PID/PGID, removes clean stops, and reaps only verified orphan groups', async () => {
@@ -411,6 +419,7 @@ describe('dev preview process lifecycle', () => {
       await reapLeftoverDevPreviewProcesses(projectDir);
       expect(await readdir(dir)).toEqual([]);
       expect(children[1]!.signalCode).toBeNull();
+      expect(children[1]!.kill(0)).toBe(true);
       const exited = once(children[1]!, 'exit');
       await writeFile(file, JSON.stringify(orphan));
       await reapLeftoverDevPreviewProcesses(projectDir);
@@ -599,6 +608,10 @@ describe('live dev preview HTTP and upgrade routes', () => {
       getDaemonPort: () => daemonPort, authorizeProjectRequest,
       hasDaemonApiAccess: () => !denyDaemonAccess,
     };
+    app.use('/api', (req, res, next) => {
+      if (!req.get('x-test-api-token-gate') || hasDevPreviewRefererScope(req, deps)) return next();
+      return res.sendStatus(401);
+    });
     registerDevPreviewRoutes(app, { ...deps, applyPreviewBridge: (html, _mime, req) => req.query.odPreviewBridge === '1'
       ? rewriteProxiedDevPreviewHtml(html, base, { injectBridgeScript: '<script data-bridge></script>' }) : html });
     const downstream = createServer(app);
@@ -708,6 +721,24 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect(asset.body).toEqual(wasm);
       expect(asset.headers['set-cookie']).toBeUndefined();
       expect(upstreamRequests.at(-1)).toMatchObject({ url: base + 'wasm/app.wasm?v=1', cookie: undefined });
+      const unscopedAsset = base + 'wasm/app.wasm';
+      const referer = origin + scopedBase + 'index.html';
+      expect(await http('GET', unscopedAsset, undefined, { referer })).toMatchObject({ status: 200, body: wasm });
+      expect(await http('GET', unscopedAsset, undefined, { referer, 'x-test-api-token-gate': '1' }))
+        .toMatchObject({ status: 200, body: wasm });
+      const wrongSessionScope = mintPreviewPathScope({
+        kind: 'dev-preview', projectId, signal: new AbortController().signal, workspaceId: 'w', workspaceMemberId: 'm',
+      });
+      for (const invalidReferer of [
+        'https://foreign.example' + scopedBase, origin + scopedBase.replace('/p1/', '/p2/'),
+        origin + base + wrongSessionScope + '/index.html', origin + forgedBase + 'index.html',
+      ]) {
+        expect((await http('GET', unscopedAsset, undefined, { referer: invalidReferer })).status).toBe(403);
+        expect((await http('GET', unscopedAsset, undefined, { referer: invalidReferer, 'x-test-api-token-gate': '1' })).status).toBe(401);
+      }
+      expect((await http('GET', unscopedAsset, undefined,
+        { referer, 'x-od-workspace-id': 'w', 'x-od-workspace-member-id': 'intruder' })).status).toBe(403);
+      expect((await http('GET', unscopedAsset + '?workspaceId=w', undefined, { referer })).status).toBe(403);
       const postHeaders = { origin, 'sec-fetch-site': 'same-origin' };
       const raw = Buffer.from([0, 255, 42]);
       expect(await http('POST', scopedBase + 'api/save', raw, postHeaders)).toMatchObject({ status: 200, body: raw });
@@ -794,6 +825,7 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect((await http('GET', scopedBase + 'wasm/app.wasm')).status).toBe(200); // Still within the scope TTL.
       await vi.advanceTimersByTimeAsync(301_000);
       expect((await http('GET', scopedBase + 'wasm/app.wasm')).status).toBe(403); // Expired scope.
+      expect((await http('GET', unscopedAsset, undefined, { referer })).status).toBe(403);
       expect(scopeSegment).toMatch(/^s-/);
       teamReads = false;
       const closed = once(client, 'close');

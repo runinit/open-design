@@ -10,6 +10,8 @@ import { readProcessIdentities } from '@open-design/platform';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildDioxusSandbox,
+  buildOsSandboxedSpawn,
+  detectDioxusOsSandbox,
   ensureDioxusSandbox,
   getDioxusSandboxPreviewDir,
   getDioxusSandboxStatus,
@@ -29,7 +31,7 @@ import type { AuthorizeProjectRequest } from '../src/collab/project-request-auth
 let runtimeDataDir: string;
 const artifact = (name: string) => ({ sourceRs: `rsx! { p { "${name}" } }` });
 const hasBinaryFn = () => true;
-const toolchain = { hasBinaryFn };
+const toolchain = { hasBinaryFn, osSandbox: 'none' } as const;
 
 beforeEach(async () => {
   runtimeDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'od-dioxus-sandbox-test-'));
@@ -224,6 +226,63 @@ describe('Dioxus sandbox source safety gate (P1-4)', () => {
   });
 });
 
+describe('Dioxus OS sandbox', () => {
+  it('probes Linux capability and honors an explicit opt-out', async () => {
+    const probe = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(Object.assign(new Error('not installed'), { code: 'ENOENT' }));
+    const linux = { platform: 'linux', env: {}, probe } as const;
+    await expect(detectDioxusOsSandbox(linux)).resolves.toBe('bwrap');
+    expect(probe).toHaveBeenLastCalledWith('bwrap', expect.arrayContaining(['--ro-bind', '/', '--unshare-net']));
+    await expect(detectDioxusOsSandbox(linux)).resolves.toBe('none'); // Installed but unusable.
+    await expect(detectDioxusOsSandbox(linux)).resolves.toBe('none'); // Not installed.
+    await expect(detectDioxusOsSandbox({ ...linux, env: { OD_DIOXUS_OS_SANDBOX: 'none' } })).resolves.toBe('none');
+    expect(probe).toHaveBeenCalledTimes(3);
+    probe.mockResolvedValue(true);
+    await expect(detectDioxusOsSandbox({ ...linux, platform: 'darwin' })).resolves.toBe('sandbox-exec');
+    expect(probe).toHaveBeenLastCalledWith('sandbox-exec', ['-p', expect.stringContaining('(deny default)'), '/usr/bin/true']);
+    await expect(detectDioxusOsSandbox({ ...linux, platform: 'win32' })).resolves.toBe('none');
+  });
+
+  it.skipIf(process.platform === 'win32')('isolates toolchain reads and confines writes without mounting HOME or ambient TMPDIR', async () => {
+    const root = await fs.realpath(runtimeDataDir);
+    const home = path.join(root, 'home');
+    const cargo = path.join(home, '.cargo');
+    const rustup = path.join(home, '.rustup');
+    const dxDir = path.join(home, 'dx-bin');
+    const dx = path.join(dxDir, 'dx');
+    const dir = path.join(root, 'sandbox');
+    const ambientTmp = path.join(root, 'outside-tmp');
+    await Promise.all([cargo, rustup, dxDir, dir, ambientTmp].map((p) => fs.mkdir(p, { recursive: true })));
+    await fs.writeFile(dx, '', { mode: 0o755 });
+    const env = { HOME: home, CARGO_HOME: cargo, RUSTUP_HOME: rustup, TMPDIR: ambientTmp, PATH: dxDir };
+    const args = ['build', '--platform', 'web'];
+    const linux = await buildOsSandboxedSpawn('dx', args, dir, env, { osSandbox: 'bwrap' });
+    expect(linux).toMatchObject({ bin: 'bwrap', cwd: dir, env: { TMPDIR: '/tmp', CARGO_NET_OFFLINE: 'true' } });
+    const mounts = linux.args.flatMap((arg, i) => ['--ro-bind', '--ro-bind-try', '--bind'].includes(arg) ? [linux.args[i + 1]] : []);
+    expect(mounts).toContain(cargo);
+    expect(mounts).toContain(rustup);
+    expect(mounts).toContain(dxDir);
+    expect(mounts).not.toContain(home);
+    expect(mounts).not.toContain('/etc');
+    expect(mounts).not.toContain(ambientTmp);
+    expect(linux.args.slice(-10)).toEqual(['--bind', dir, dir, '--chdir', dir, '--', dx, ...args]);
+
+    const mac = await buildOsSandboxedSpawn('dx', args, dir, env, { osSandbox: 'sandbox-exec' });
+    expect(mac).toMatchObject({ bin: 'sandbox-exec', cwd: dir, env: { TMPDIR: dir, CARGO_NET_OFFLINE: 'true' } });
+    const profile = mac.args[1]!;
+    expect(profile).toContain('(deny default)');
+    for (const allowed of [cargo, rustup, dxDir, dir]) expect(profile).toContain(`(subpath ${JSON.stringify(allowed)})`);
+    expect(profile).not.toContain(`(subpath ${JSON.stringify(home)})`);
+    expect(profile).not.toContain(ambientTmp);
+    expect(mac.args.slice(2)).toEqual([dx, ...args]);
+
+    const alias = path.join(root, 'home-alias');
+    await fs.symlink(home, alias);
+    await expect(buildOsSandboxedSpawn('dx', args, dir, { ...env, CARGO_HOME: alias }, { osSandbox: 'bwrap' }))
+      .rejects.toThrow('cannot expose a home directory');
+  });
+});
+
 describe('Dioxus sandbox process reaper (P2-3)', () => {
   it('resolves the run record directory under the daemon data root', () => {
     expect(resolveDioxusSandboxRunDir(runtimeDataDir)).toBe(
@@ -262,6 +321,7 @@ describe('Dioxus sandbox process reaper (P2-3)', () => {
       await fs.writeFile(record, JSON.stringify({ ...base, startedAtMs: 1 }));
       await expect(reapLeftoverDioxusSandboxProcesses(runtimeDataDir)).resolves.toEqual({ reaped: 0, removed: 1 });
       expect(sleeper.kill(0)).toBe(true);
+      await expect(fs.access(record)).rejects.toMatchObject({ code: 'ENOENT' });
       const verified = { ...base, startedAtMs: identity!.startedAtMs };
       await fs.writeFile(record, JSON.stringify({ ...verified, ownerPid: process.pid }));
       await expect(reapLeftoverDioxusSandboxProcesses(runtimeDataDir)).resolves.toEqual({ reaped: 0, removed: 0 });
@@ -536,7 +596,7 @@ describe('Dioxus sandbox HTTP routes', () => {
       if (!address || typeof address === 'string') throw new Error('expected TCP address');
       const base = `http://127.0.0.1:${address.port}`;
       const status = await fetch(`${base}/api/dioxus-sandbox/status`);
-      expect(await status.json()).toMatchObject({ initialized: false, building: false, toolchains: { dx: true, cargo: true } });
+      expect(await status.json()).toMatchObject({ initialized: false, building: false, osSandbox: 'none', toolchains: { dx: true, cargo: true } });
       const project = `${base}/api/projects/p1/dioxus-sandbox`;
       const post = (body: object, denied = false) => fetch(`${project}/build`, {
         method: 'POST', headers: { 'content-type': 'application/json', ...(denied ? { 'x-deny': '1' } : {}) },
@@ -604,6 +664,13 @@ describe('Dioxus sandbox HTTP hardening (P1-4, P2-4, P3-3, P3-4)', () => {
     const app = express();
     app.use(express.json());
     clearDioxusSandboxPreviewScopesForTests();
+    app.use((req, res, next) => {
+      if (req.get('x-test-remote-peer')) {
+        res.setHeader('Connection', 'close');
+        Object.defineProperty(req.socket, 'remoteAddress', { value: '192.0.2.5' });
+      }
+      next();
+    });
     registerDioxusSandboxRoutes(app, {
       db: null,
       paths: { RUNTIME_DATA_DIR: runtimeDataDir, PROJECTS_DIR: projectsDir },
@@ -650,20 +717,33 @@ describe('Dioxus sandbox HTTP hardening (P1-4, P2-4, P3-3, P3-4)', () => {
   });
 
   it('serves a pinned bundle after rebuild and keeps latest resolving', async () => {
-    const { server, base } = await startTeamServer();
+    const { server, base, authorizeProjectRequest } = await startTeamServer();
     try {
       const headers = {
         'content-type': 'application/json',
         'x-od-workspace-id': 'w1',
         'x-od-workspace-member-id': 'm1',
       };
-      const first = (await (await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
+      const latest = `${base}/api/projects/team1/dioxus-sandbox/latest`;
+      const remoteHeaders = { ...headers, 'x-test-remote-peer': '1' };
+      const empty = await fetch(latest, { headers: remoteHeaders });
+      expect(empty.status).toBe(200);
+      expect(await empty.json()).toEqual({ available: false });
+      const build = () => fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
         method: 'POST', headers, body: JSON.stringify({ entry: 'Card.rs' }),
-      })).json()) as { previewUrl: string; bundleId: string };
-      const second = (await (await fetch(`${base}/api/projects/team1/dioxus-sandbox/build`, {
-        method: 'POST', headers, body: JSON.stringify({ entry: 'Card.rs' }),
-      })).json()) as { previewUrl: string; bundleId: string };
+      });
+      const firstBuild = await build();
+      expect(firstBuild.status).toBe(200);
+      const first = await firstBuild.json() as { previewUrl: string; bundleId: string };
+      const secondBuild = await build();
+      expect(secondBuild.status).toBe(200);
+      const second = await secondBuild.json() as typeof first;
       expect(first.bundleId).not.toBe(second.bundleId);
+      const current = await fetch(latest, { headers: remoteHeaders });
+      expect(current.status).toBe(200);
+      expect(await current.json()).toEqual({ available: true, previewUrl: second.previewUrl, bundleId: second.bundleId });
+      expect(authorizeProjectRequest).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), 'team1', { mode: 'read' });
+      expect((await fetch(latest, { headers: { 'x-test-remote-peer': '1' } })).status).toBe(403);
       const nav = '?workspaceId=w1&workspaceMemberId=m1';
       // The first bundle survives the rebuild (grace retention, no 404 race).
       expect((await fetch(`${base}${first.previewUrl}${nav}`)).status).toBe(200);

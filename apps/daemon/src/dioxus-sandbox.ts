@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:chil
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type { DioxusSandboxBuildErrorCode, DioxusSandboxStatusResponse } from '@open-design/contracts';
 import {
@@ -28,6 +29,7 @@ export interface DioxusArtifactInput {
 }
 
 export interface DioxusSandboxBuildOptions extends DioxusSandboxOptions {
+  osSandbox?: 'auto' | DioxusOsSandbox;
   /** Stage this input while holding the same lock as the compiler. */
   artifact?: DioxusArtifactInput;
   /** Publish a separate, last-successful bundle for this project. */
@@ -47,7 +49,8 @@ export type DioxusSandboxBuildResult = { durationMs: number; diagnostics: string
   | { ok: false; code: DioxusSandboxBuildError; message: string }
 );
 
-type DioxusSandboxStatus = DioxusSandboxStatusResponse;
+export type DioxusOsSandbox = 'bwrap' | 'sandbox-exec' | 'none';
+export type DioxusSandboxStatus = DioxusSandboxStatusResponse & { osSandbox: DioxusOsSandbox };
 
 interface SandboxQueue {
   tail: Promise<void>;
@@ -469,7 +472,14 @@ export async function reapLeftoverDioxusSandboxProcesses(
         if ((!identity || identity.startedAtMs === null) && (isProcessAlive(pid) || isProcessGroupAlive(pgid))) {
           throw new Error(`Unverifiable leftover Dioxus sandbox process ${pid}`);
         }
-        if (identity && identity.startedAtMs === startedAtMs && identity.processGroupId === pgid) {
+        if (identity?.startedAtMs != null && identity.startedAtMs !== startedAtMs) {
+          // This PID belongs to a different process. Never signal it or its group.
+          await fs.rm(file, { force: true });
+          result.removed += 1;
+          continue;
+        }
+        if (identity && identity.startedAtMs === startedAtMs) {
+          if (identity.processGroupId !== pgid) throw new Error(`Unverifiable leftover Dioxus sandbox group ${pid}`);
           if (pgid !== null) {
             const { survived } = await terminateProcessGroup(pgid, { termGraceMs: 500, killGraceMs: 1_000 });
             if (survived) throw new Error(`Leftover Dioxus sandbox process group survived: ${pgid}`);
@@ -495,17 +505,117 @@ function toolchainPath(): string {
   return (process.env.PATH ?? '').split(path.delimiter).filter((dir) => path.isAbsolute(dir)).join(path.delimiter);
 }
 
-async function hasBinary(bin: 'dx' | 'cargo'): Promise<boolean> {
-  const name = process.platform === 'win32' ? `${bin}.exe` : bin;
-  for (const dir of toolchainPath().split(path.delimiter).filter(Boolean)) {
+async function findExecutable(name: string, searchPath: string): Promise<string | null> {
+  for (const dir of searchPath.split(path.delimiter).filter((dir) => path.isAbsolute(dir))) {
     const candidate = path.join(dir, name);
     try {
       if (!(await fs.stat(candidate)).isFile()) continue;
       await fs.access(candidate, constants.X_OK);
-      return true;
+      return candidate;
     } catch { /* Try the next PATH entry. */ }
   }
-  return false;
+  return null;
+}
+
+async function hasBinary(bin: 'dx' | 'cargo'): Promise<boolean> {
+  return Boolean(await findExecutable(process.platform === 'win32' ? `${bin}.exe` : bin, toolchainPath()));
+}
+
+type OsSandboxProbe = (bin: string, args: string[]) => Promise<boolean>;
+const BWRAP_ISOLATION = ['--unshare-net', '--unshare-pid', '--die-with-parent', '--cap-drop', 'ALL'];
+const SEATBELT_BASE = ['(version 1)', '(deny default)', '(allow process-fork process-exec)', '(allow sysctl-read)'];
+const sandboxProbes = new Map<string, Promise<boolean>>();
+
+function probeOsSandbox(bin: string, args: string[]): Promise<boolean> {
+  const env = { PATH: toolchainPath() };
+  const key = `${bin}:${env.PATH}`;
+  let result = sandboxProbes.get(key);
+  if (!result) {
+    result = new Promise((resolve) => {
+      execFile(bin, args, { env, timeout: 2_000, killSignal: 'SIGKILL' }, (error) => resolve(!error));
+    });
+    sandboxProbes.set(key, result);
+  }
+  return result;
+}
+
+/** Probe actual isolation support: bwrap may exist without usable user namespaces. */
+export async function detectDioxusOsSandbox(options: {
+  osSandbox?: DioxusSandboxBuildOptions['osSandbox'];
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  probe?: OsSandboxProbe;
+} = {}): Promise<DioxusOsSandbox> {
+  const { env = process.env, platform = process.platform, probe = probeOsSandbox } = options;
+  const supported = platform === 'linux' ? 'bwrap' : platform === 'darwin' ? 'sandbox-exec' : 'none';
+  const configured = env.OD_DIOXUS_OS_SANDBOX;
+  const mode = options.osSandbox ?? (configured === 'none' || configured === 'bwrap' || configured === 'sandbox-exec' ? configured : 'auto');
+  if (supported === 'none' || (mode !== 'auto' && mode !== supported)) return 'none';
+  const args = supported === 'bwrap'
+    ? [...BWRAP_ISOLATION, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', '/usr/bin/true']
+    : ['-p', [...SEATBELT_BASE, '(allow file-read* (subpath "/usr") (subpath "/System") (subpath "/Library"))'].join('\n'), '/usr/bin/true'];
+  try {
+    return await probe(supported, args) ? supported : 'none';
+  } catch {
+    return 'none';
+  }
+}
+
+async function resolveToolchainMount(dir: string): Promise<{ source: string; dest: string } | null> {
+  if (!path.isAbsolute(dir)) throw new Error('Dioxus toolchain directories must be absolute');
+  const source = await fs.realpath(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  return source ? { source, dest: path.resolve(dir) } : null;
+}
+
+/** Build a shell-free spawn spec. The sandbox never receives a home directory bind. */
+export async function buildOsSandboxedSpawn(
+  bin: string, args: string[], dir: string, env: NodeJS.ProcessEnv, options: { osSandbox: DioxusOsSandbox },
+): Promise<{ bin: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }> {
+  if (options.osSandbox === 'none') return { bin, args, cwd: dir, env };
+  const sandboxDir = await fs.realpath(dir);
+  const home = env.HOME ?? homedir();
+  const homes = await Promise.all([home, homedir()].map(async (p) => await fs.realpath(p).catch(() => path.resolve(p))));
+  const executable = path.isAbsolute(bin) ? bin : await findExecutable(bin, env.PATH ?? '');
+  if (!executable) throw new Error('Could not locate dx for the Dioxus OS sandbox');
+  const dx = await fs.realpath(executable);
+  const cargoHome = env.CARGO_HOME ?? path.join(home, '.cargo');
+  const rustupHome = env.RUSTUP_HOME ?? path.join(home, '.rustup');
+  const mounts = (await Promise.all([cargoHome, rustupHome, path.dirname(dx)].map(resolveToolchainMount)))
+    .filter((mount) => mount !== null);
+  if (homes.some((h) => pathContains(sandboxDir, h) || mounts.some(({ source, dest }) =>
+    pathContains(source, h) || pathContains(dest, h)))) {
+    throw new Error('The Dioxus OS sandbox cannot expose a home directory');
+  }
+  const tmp = options.osSandbox === 'bwrap' ? '/tmp' : sandboxDir;
+  const isolatedEnv = { ...env, HOME: sandboxDir, CARGO_HOME: cargoHome, RUSTUP_HOME: rustupHome,
+    CARGO_TARGET_DIR: path.join(sandboxDir, 'target'),
+    XDG_DATA_HOME: path.join(sandboxDir, '.local', 'share'), XDG_CACHE_HOME: path.join(sandboxDir, '.cache'),
+    TMPDIR: tmp, TMP: tmp, TEMP: tmp, CARGO_NET_OFFLINE: 'true',
+    // Override user Cargo config wrappers which can point to unmounted host tools.
+    RUSTC_WRAPPER: '', RUSTC_WORKSPACE_WRAPPER: '',
+  };
+  if (options.osSandbox === 'bwrap') {
+    const binds = ['/lib', '/lib64', '/bin', '/etc/ld.so.cache', '/etc/passwd', '/etc/group', '/etc/resolv.conf', '/etc/ssl']
+      .flatMap((p) => ['--ro-bind-try', p, p]);
+    const toolchainBinds = [...new Map(mounts.map(({ source, dest }) => [dest, source]))]
+      .flatMap(([dest, source]) => ['--ro-bind', source, dest]);
+    return { bin: 'bwrap', cwd: sandboxDir, env: isolatedEnv, args: [
+      ...BWRAP_ISOLATION, '--ro-bind', '/usr', '/usr', ...binds,
+      '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+      ...toolchainBinds,
+      '--bind', sandboxDir, sandboxDir, '--chdir', sandboxDir, '--', dx, ...args,
+    ] };
+  }
+  const subpath = (p: string) => `(subpath ${JSON.stringify(p)})`;
+  const readOnly = ['/usr', '/bin', '/System', '/Library', ...mounts.map(({ source }) => source)];
+  const profile = [...SEATBELT_BASE,
+    `(allow file-read* ${[...new Set([...readOnly, sandboxDir])].map(subpath).join(' ')} (literal "/dev/null") (literal "/dev/urandom"))`,
+    `(allow file-write* ${subpath(sandboxDir)} (literal "/dev/null"))`,
+  ].join('\n');
+  return { bin: 'sandbox-exec', cwd: sandboxDir, env: isolatedEnv, args: ['-p', profile, dx, ...args] };
 }
 
 async function probeToolchains(probe: NonNullable<DioxusSandboxBuildOptions['hasBinaryFn']>): Promise<DioxusSandboxStatus['toolchains']> {
@@ -515,16 +625,17 @@ async function probeToolchains(probe: NonNullable<DioxusSandboxBuildOptions['has
 
 export async function getDioxusSandboxStatus(
   runtimeDataDir: string,
-  options: Pick<DioxusSandboxBuildOptions, 'hasBinaryFn'> = {},
+  options: Pick<DioxusSandboxBuildOptions, 'hasBinaryFn' | 'osSandbox'> = {},
 ): Promise<DioxusSandboxStatus> {
   const sandboxDir = resolveDioxusSandboxDir(runtimeDataDir);
-  const [cargo, dioxus, main, toolchains] = await Promise.all([
+  const [cargo, dioxus, main, toolchains, osSandbox] = await Promise.all([
     readIfExists(path.join(sandboxDir, 'Cargo.toml')),
     readIfExists(path.join(sandboxDir, 'Dioxus.toml')),
     readIfExists(path.join(sandboxDir, 'src', 'main.rs')),
     probeToolchains(options.hasBinaryFn ?? hasBinary),
+    detectDioxusOsSandbox(options),
   ]);
-  return { sandboxDir, initialized: Boolean(cargo && dioxus && main), toolchains, building: Boolean(queues.get(sandboxDir)?.builds.size) };
+  return { sandboxDir, initialized: Boolean(cargo && dioxus && main), toolchains, osSandbox, building: Boolean(queues.get(sandboxDir)?.builds.size) };
 }
 
 function buildEnvironment(dir: string): NodeJS.ProcessEnv {
@@ -557,18 +668,21 @@ async function killBuild(child: ChildProcess, grouped: boolean): Promise<void> {
   child.kill('SIGKILL');
 }
 
-function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSignal, runDir: string | null): Promise<{
+async function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSignal, runDir: string | null): Promise<{
   logs: string; error?: { code: DioxusSandboxBuildError; message: string };
 }> {
   const timeoutMs = options.timeoutMs ?? BUILD_TIMEOUT_MS;
   const args = ['build', '--platform', 'web'];
   if (options.release) args.push('--release');
+  const osSandbox = await detectDioxusOsSandbox(options);
+  const spec = await buildOsSandboxedSpawn(process.platform === 'win32' ? 'dx.exe' : 'dx', args, dir, buildEnvironment(dir), { osSandbox });
+  if (signal.aborted) return { logs: '', error: { code: 'BUILD_CANCELLED', message: 'Dioxus sandbox build was cancelled' } };
   return new Promise((resolve) => {
     const grouped = process.platform !== 'win32';
     const spawnedAtMs = Date.now();
-    const child = (options.spawnFn ?? spawn)(process.platform === 'win32' ? 'dx.exe' : 'dx', args, {
-      cwd: dir, shell: false, detached: grouped, windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'], env: buildEnvironment(dir),
+    const child = (options.spawnFn ?? spawn)(spec.bin, spec.args, {
+      cwd: spec.cwd, shell: false, detached: grouped, windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'], env: spec.env,
     });
     // Best-effort PID/PGID record so a startup reaper can kill this group
     // if the daemon crashes mid-build. Removed on clean exit in `finish`;
@@ -669,14 +783,11 @@ export async function getDioxusSandboxPreviewDir(
   bundleId?: string,
 ): Promise<string | null> {
   const root = projectBundleRoot(resolveDioxusSandboxDir(runtimeDataDir), projectId);
-  if (bundleId !== undefined) {
-    if (!isDioxusSandboxBundleName(bundleId)) return null;
-    const dir = path.join(root, bundleId);
-    const stat = await fs.lstat(dir).catch(() => null);
-    return stat?.isDirectory() ? dir : null;
-  }
-  const latest = await readIfExists(path.join(root, 'latest'));
-  return isDioxusSandboxBundleName(latest) ? path.join(root, latest) : null;
+  const id = bundleId ?? await readIfExists(path.join(root, 'latest'));
+  if (!isDioxusSandboxBundleName(id)) return null;
+  const dir = path.join(root, id);
+  const stat = await fs.lstat(dir).catch(() => null);
+  return stat?.isDirectory() ? dir : null;
 }
 
 async function publishBundle(dir: string, projectId: string, outputDir: string): Promise<string> {
