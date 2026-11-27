@@ -15,6 +15,10 @@ const TEMPLATE = '# OpenDesign Dioxus sandbox template v1';
 const VERSION_HEADER = /^# OpenDesign Dioxus sandbox template v\d+; dioxus ([\w.-]+)\r?\n/;
 const DEFAULT_DIOXUS_VERSION = '0.6';
 const BUILD_TIMEOUT_MS = 180_000;
+/** Network warm-up downloads crates and dx's wasm-bindgen; allow more time. */
+const WARMUP_TIMEOUT_MS = 600_000;
+const WARMUP_MARKER_PREFIX = '.od-warmup-';
+const MAX_RETAINED_BUNDLES = 16;
 const MAX_LOG_BYTES = 64 * 1024;
 const DEFAULT_CSS = ':root { color-scheme: light dark; font-family: system-ui, sans-serif; }\nbody { margin: 0; }\n';
 const PLACEHOLDER = 'rsx! { p { "Build a Dioxus component to preview it here." } }';
@@ -40,6 +44,12 @@ export interface DioxusSandboxBuildOptions extends DioxusSandboxOptions {
   signal?: AbortSignal;
   hasBinaryFn?: (bin: 'dx' | 'cargo') => boolean | Promise<boolean>;
   spawnFn?: (bin: string, args: string[], options: SpawnOptions) => ChildProcess;
+  /** Test seam for the OS sandbox capability probe. */
+  probe?: (bin: string, args: string[]) => Promise<boolean>;
+  /** Test seam: the raw `dx --version` output, or null when unavailable. */
+  dxVersionFn?: () => Promise<string | null>;
+  /** Project-relative `.rs` file the staged artifact was read from. */
+  entry?: string;
 }
 
 type DioxusSandboxBuildError = DioxusSandboxBuildErrorCode;
@@ -139,6 +149,44 @@ async function ensureWorkspace(dir: string, options: DioxusSandboxOptions): Prom
   const css = path.join(dir, 'assets', 'main.css');
   if (await readIfExists(css) === undefined) await atomicWrite(css, DEFAULT_CSS);
   return dir;
+}
+
+/**
+ * Map an installed `dx --version` (`dioxus 0.7.10 (57d6794)`) to the
+ * `dioxus` crate requirement the template must use. `dx` refuses to build
+ * a crate whose Dioxus major.minor differs from its own.
+ */
+export function dioxusVersionForDx(output: string | null | undefined): string | null {
+  const match = /(?:^|\s)(\d+)\.(\d+)\.\d+/.exec(output ?? '');
+  if (!match) return null;
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  return major === 0 && minor >= 6 ? `0.${minor}` : major > 0 ? `${major}.${minor}` : DEFAULT_DIOXUS_VERSION;
+}
+
+const dxVersions = new Map<string, Promise<string | null>>();
+
+/** Cached per `dx` binary identity so an upgrade is noticed without a restart. */
+async function readDxVersion(dir: string): Promise<string | null> {
+  const env = buildEnvironment(dir);
+  const executable = await findExecutable(process.platform === 'win32' ? 'dx.exe' : 'dx', env.PATH ?? '');
+  if (!executable) return null;
+  const stat = await fs.stat(executable).catch(() => null);
+  const key = `${executable}:${stat?.mtimeMs ?? 0}:${stat?.size ?? 0}`;
+  let version = dxVersions.get(key);
+  if (!version) {
+    version = new Promise((resolve) => {
+      try {
+        execFile(executable, ['--version'], { env, timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true }, (error, stdout) => {
+          resolve(error ? null : String(stdout).trim() || null);
+        });
+      } catch {
+        resolve(null); // e.g. ENOEXEC is thrown synchronously, not reported via the callback.
+      }
+    });
+    dxVersions.set(key, version);
+    void version.then((value) => { if (value === null && dxVersions.get(key) === version) dxVersions.delete(key); });
+  }
+  return version;
 }
 
 export function ensureDioxusSandbox(runtimeDataDir: string, options: DioxusSandboxOptions = {}): Promise<string> {
@@ -522,21 +570,47 @@ async function hasBinary(bin: 'dx' | 'cargo'): Promise<boolean> {
 }
 
 type OsSandboxProbe = (bin: string, args: string[]) => Promise<boolean>;
-const BWRAP_ISOLATION = ['--unshare-net', '--unshare-pid', '--die-with-parent', '--cap-drop', 'ALL'];
+const BWRAP_ISOLATION = [
+  '--unshare-net', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try',
+  '--die-with-parent', '--cap-drop', 'ALL',
+];
 const SEATBELT_BASE = ['(version 1)', '(deny default)', '(allow process-fork process-exec)', '(allow sysctl-read)'];
 const sandboxProbes = new Map<string, Promise<boolean>>();
 
+/**
+ * Only a successful probe is cached: a timeout or transient failure (a busy
+ * host, a briefly exhausted user-namespace quota) must not disable the OS
+ * sandbox for the rest of the daemon's lifetime.
+ */
 function probeOsSandbox(bin: string, args: string[]): Promise<boolean> {
   const env = { PATH: toolchainPath() };
-  const key = `${bin}:${env.PATH}`;
-  let result = sandboxProbes.get(key);
-  if (!result) {
-    result = new Promise((resolve) => {
+  const key = `${bin}:${env.PATH}:${args.join('\0')}`;
+  const cached = sandboxProbes.get(key);
+  if (cached) return cached;
+  const result = new Promise<boolean>((resolve) => {
+    try {
       execFile(bin, args, { env, timeout: 2_000, killSignal: 'SIGKILL' }, (error) => resolve(!error));
-    });
-    sandboxProbes.set(key, result);
-  }
+    } catch {
+      resolve(false); // Synchronous spawn failures (e.g. ENOEXEC) mean unusable.
+    }
+  });
+  sandboxProbes.set(key, result);
+  void result.then((ok) => { if (!ok && sandboxProbes.get(key) === result) sandboxProbes.delete(key); });
   return result;
+}
+
+const sandboxFallbackWarnings = new Set<string>();
+
+/** Test seam: forget cached probes and already-emitted fallback warnings. */
+export function resetDioxusSandboxProbesForTests(): void {
+  sandboxProbes.clear();
+  sandboxFallbackWarnings.clear();
+}
+
+function warnSandboxFallback(message: string): void {
+  if (sandboxFallbackWarnings.has(message)) return;
+  sandboxFallbackWarnings.add(message);
+  console.warn(`[dioxus-sandbox] ${message}; building without an OS sandbox (set OD_DIOXUS_OS_SANDBOX=none to silence)`);
 }
 
 /** Probe actual isolation support: bwrap may exist without usable user namespaces. */
@@ -550,15 +624,26 @@ export async function detectDioxusOsSandbox(options: {
   const supported = platform === 'linux' ? 'bwrap' : platform === 'darwin' ? 'sandbox-exec' : 'none';
   const configured = env.OD_DIOXUS_OS_SANDBOX;
   const mode = options.osSandbox ?? (configured === 'none' || configured === 'bwrap' || configured === 'sandbox-exec' ? configured : 'auto');
-  if (supported === 'none' || (mode !== 'auto' && mode !== supported)) return 'none';
+  if (mode === 'none') return 'none';
+  if (supported === 'none') {
+    warnSandboxFallback(`no OS sandbox is available on ${platform}`);
+    return 'none';
+  }
+  if (mode !== 'auto' && mode !== supported) {
+    warnSandboxFallback(`OS sandbox '${mode}' is not available on ${platform}`);
+    return 'none';
+  }
   const args = supported === 'bwrap'
     ? [...BWRAP_ISOLATION, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', '/usr/bin/true']
     : ['-p', [...SEATBELT_BASE, '(allow file-read* (subpath "/usr") (subpath "/System") (subpath "/Library"))'].join('\n'), '/usr/bin/true'];
+  let usable = false;
   try {
-    return await probe(supported, args) ? supported : 'none';
+    usable = await probe(supported, args);
   } catch {
-    return 'none';
+    usable = false;
   }
+  if (!usable) warnSandboxFallback(`the ${supported} isolation probe failed (not installed or unusable)`);
+  return usable ? supported : 'none';
 }
 
 async function resolveToolchainMount(dir: string): Promise<{ source: string; dest: string } | null> {
@@ -570,7 +655,43 @@ async function resolveToolchainMount(dir: string): Promise<{ source: string; des
   return source ? { source, dest: path.resolve(dir) } : null;
 }
 
-/** Build a shell-free spawn spec. The sandbox never receives a home directory bind. */
+/** Only these `$CARGO_HOME` children are toolchain inputs; the root holds `credentials.toml` and `config.toml`. */
+const CARGO_HOME_MOUNTS = ['bin', 'registry', 'git'];
+
+/**
+ * PATH directory and real directory of each of `cargo`/`rustc`, so Homebrew,
+ * Nix, mise, asdf and linuxbrew toolchains (symlinked into a PATH shim dir)
+ * resolve inside the sandbox exactly as they do on the host.
+ */
+async function toolchainBinaryDirs(searchPath: string): Promise<string[]> {
+  const dirs: string[] = [];
+  for (const name of ['cargo', 'rustc']) {
+    const found = await findExecutable(name, searchPath);
+    if (!found) continue;
+    dirs.push(path.dirname(found));
+    const real = await fs.realpath(found).catch(() => null);
+    if (real) dirs.push(path.dirname(real));
+  }
+  return dirs;
+}
+
+/** The environment every toolchain process sees; also used by the networked template warm-up. */
+function isolatedToolchainEnv(sandboxDir: string, env: NodeJS.ProcessEnv, home: string, tmp: string, offline: boolean): NodeJS.ProcessEnv {
+  return { ...env, HOME: sandboxDir,
+    CARGO_HOME: env.CARGO_HOME ?? path.join(home, '.cargo'), RUSTUP_HOME: env.RUSTUP_HOME ?? path.join(home, '.rustup'),
+    CARGO_TARGET_DIR: path.join(sandboxDir, 'target'),
+    XDG_DATA_HOME: path.join(sandboxDir, '.local', 'share'), XDG_CACHE_HOME: path.join(sandboxDir, '.cache'),
+    TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+    ...(offline ? { CARGO_NET_OFFLINE: 'true' } : {}),
+    // Override user Cargo config wrappers which can point to unmounted host tools.
+    RUSTC_WRAPPER: '', RUSTC_WORKSPACE_WRAPPER: '',
+  };
+}
+
+/**
+ * Build a shell-free spawn spec. The sandbox never receives a home directory
+ * bind, and never the `$CARGO_HOME` root (registry tokens, user config).
+ */
 export async function buildOsSandboxedSpawn(
   bin: string, args: string[], dir: string, env: NodeJS.ProcessEnv, options: { osSandbox: DioxusOsSandbox },
 ): Promise<{ bin: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }> {
@@ -581,27 +702,31 @@ export async function buildOsSandboxedSpawn(
   const executable = path.isAbsolute(bin) ? bin : await findExecutable(bin, env.PATH ?? '');
   if (!executable) throw new Error('Could not locate dx for the Dioxus OS sandbox');
   const dx = await fs.realpath(executable);
-  const cargoHome = env.CARGO_HOME ?? path.join(home, '.cargo');
-  const rustupHome = env.RUSTUP_HOME ?? path.join(home, '.rustup');
-  const mounts = (await Promise.all([cargoHome, rustupHome, path.dirname(dx)].map(resolveToolchainMount)))
-    .filter((mount) => mount !== null);
+  const tmp = options.osSandbox === 'bwrap' ? '/tmp' : sandboxDir;
+  const isolatedEnv = isolatedToolchainEnv(sandboxDir, env, home, tmp, true);
+  const cargoHome = isolatedEnv.CARGO_HOME!;
+  const rustupHome = isolatedEnv.RUSTUP_HOME!;
+  const toolHomes = await Promise.all([cargoHome, rustupHome].map(async (p) => await fs.realpath(p).catch(() => path.resolve(p))));
+  if (toolHomes.some((toolHome) => homes.some((h) => pathContains(toolHome, h)))) {
+    throw new Error('The Dioxus OS sandbox cannot expose a home directory');
+  }
+  const mountDirs = [
+    ...CARGO_HOME_MOUNTS.map((child) => path.join(cargoHome, child)), rustupHome, path.dirname(dx),
+    ...await toolchainBinaryDirs(env.PATH ?? ''),
+  ];
+  const mounts = (await Promise.all(mountDirs.map(resolveToolchainMount))).filter((mount) => mount !== null);
   if (homes.some((h) => pathContains(sandboxDir, h) || mounts.some(({ source, dest }) =>
     pathContains(source, h) || pathContains(dest, h)))) {
     throw new Error('The Dioxus OS sandbox cannot expose a home directory');
   }
-  const tmp = options.osSandbox === 'bwrap' ? '/tmp' : sandboxDir;
-  const isolatedEnv = { ...env, HOME: sandboxDir, CARGO_HOME: cargoHome, RUSTUP_HOME: rustupHome,
-    CARGO_TARGET_DIR: path.join(sandboxDir, 'target'),
-    XDG_DATA_HOME: path.join(sandboxDir, '.local', 'share'), XDG_CACHE_HOME: path.join(sandboxDir, '.cache'),
-    TMPDIR: tmp, TMP: tmp, TEMP: tmp, CARGO_NET_OFFLINE: 'true',
-    // Override user Cargo config wrappers which can point to unmounted host tools.
-    RUSTC_WRAPPER: '', RUSTC_WORKSPACE_WRAPPER: '',
-  };
+  if (mounts.some(({ source, dest }) => source === path.parse(source).root || dest === path.parse(dest).root)) {
+    throw new Error('The Dioxus OS sandbox cannot expose the filesystem root');
+  }
   if (options.osSandbox === 'bwrap') {
     const binds = ['/lib', '/lib64', '/bin', '/etc/ld.so.cache', '/etc/passwd', '/etc/group', '/etc/resolv.conf', '/etc/ssl']
       .flatMap((p) => ['--ro-bind-try', p, p]);
     const toolchainBinds = [...new Map(mounts.map(({ source, dest }) => [dest, source]))]
-      .flatMap(([dest, source]) => ['--ro-bind', source, dest]);
+      .flatMap(([dest, source]) => ['--ro-bind-try', source, dest]);
     return { bin: 'bwrap', cwd: sandboxDir, env: isolatedEnv, args: [
       ...BWRAP_ISOLATION, '--ro-bind', '/usr', '/usr', ...binds,
       '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
@@ -668,15 +793,25 @@ async function killBuild(child: ChildProcess, grouped: boolean): Promise<void> {
   child.kill('SIGKILL');
 }
 
-async function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSignal, runDir: string | null): Promise<{
-  logs: string; error?: { code: DioxusSandboxBuildError; message: string };
-}> {
-  const timeoutMs = options.timeoutMs ?? BUILD_TIMEOUT_MS;
+type ProcessSpec = { bin: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv };
+type ProcessOutcome = { logs: string; error?: { code: DioxusSandboxBuildError; message: string } };
+
+function dxArgs(options: DioxusSandboxBuildOptions): string[] {
   const args = ['build', '--platform', 'web'];
   if (options.release) args.push('--release');
-  const osSandbox = await detectDioxusOsSandbox(options);
-  const spec = await buildOsSandboxedSpawn(process.platform === 'win32' ? 'dx.exe' : 'dx', args, dir, buildEnvironment(dir), { osSandbox });
-  if (signal.aborted) return { logs: '', error: { code: 'BUILD_CANCELLED', message: 'Dioxus sandbox build was cancelled' } };
+  return args;
+}
+
+async function runDx(dir: string, options: DioxusSandboxBuildOptions, osSandbox: DioxusOsSandbox, signal: AbortSignal, runDir: string | null): Promise<ProcessOutcome> {
+  const spec = await buildOsSandboxedSpawn(process.platform === 'win32' ? 'dx.exe' : 'dx', dxArgs(options), dir, buildEnvironment(dir), { osSandbox });
+  return runProcess(spec, options, options.timeoutMs ?? BUILD_TIMEOUT_MS, 'dx build', signal, runDir);
+}
+
+function runProcess(
+  spec: ProcessSpec, options: DioxusSandboxBuildOptions, timeoutMs: number, label: string,
+  signal: AbortSignal, runDir: string | null,
+): Promise<ProcessOutcome> {
+  if (signal.aborted) return Promise.resolve({ logs: '', error: { code: 'BUILD_CANCELLED', message: 'Dioxus sandbox build was cancelled' } });
   return new Promise((resolve) => {
     const grouped = process.platform !== 'win32';
     const spawnedAtMs = Date.now();
@@ -752,7 +887,7 @@ async function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: Ab
       }, 1_000);
     };
     const cancel = () => { void stop('BUILD_CANCELLED', 'Dioxus sandbox is shutting down'); };
-    const timer = setTimeout(() => { void stop('BUILD_TIMEOUT', `dx build exceeded ${timeoutMs} ms`); }, timeoutMs);
+    const timer = setTimeout(() => { void stop('BUILD_TIMEOUT', `${label} exceeded ${timeoutMs} ms`); }, timeoutMs);
     child.stdout?.on('data', capture);
     child.stderr?.on('data', capture);
     child.once('error', (err) => {
@@ -761,13 +896,76 @@ async function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: Ab
     });
     child.once('close', (code, killedBy) => {
       closed = true;
-      if (code !== 0) error ??= { code: 'BUILD_FAILED', message: `dx build exited with ${killedBy ?? code}` };
+      if (code !== 0) error ??= { code: 'BUILD_FAILED', message: `${label} exited with ${killedBy ?? code}` };
       finish();
     });
     signal.addEventListener('abort', cancel, { once: true });
     if (signal.aborted) cancel();
   });
 }
+
+function warmupMarker(dir: string, options: DioxusSandboxBuildOptions): string {
+  return path.join(dir, `${WARMUP_MARKER_PREFIX}${options.release ? 'release' : 'debug'}.json`);
+}
+
+async function warmupKey(dir: string, dxVersion: string | null, options: DioxusSandboxBuildOptions): Promise<string> {
+  const hash = createHash('sha256').update(`dx:${dxVersion ?? 'unknown'}\0release:${options.release === true}\0`);
+  for (const name of ['Cargo.toml', 'Dioxus.toml', path.join('src', 'main.rs')]) {
+    hash.update(`${name}\0${await readIfExists(path.join(dir, name)) ?? ''}\0`);
+  }
+  return hash.digest('hex');
+}
+
+const WARMUP_ESCAPE_HATCH = 'Set OD_DIOXUS_OS_SANDBOX=none to build without the OS sandbox (for example on an offline host).';
+
+/**
+ * bwrap builds run with no network, so Cargo's registry, the template's
+ * dependency graph and dx's wasm-bindgen (cached under the sandbox's
+ * `XDG_DATA_HOME`) must be populated beforehand. Warm-up runs once per
+ * template + dx version, only ever compiles the daemon's own placeholder
+ * component (no user code runs while the network is available), and uses
+ * the same scrubbed environment as sandboxed builds (no daemon token or
+ * provider keys).
+ */
+async function ensureWarmup(
+  dir: string, options: DioxusSandboxBuildOptions, dxVersion: string | null, signal: AbortSignal, runDir: string | null,
+): Promise<ProcessOutcome & { warmed: boolean }> {
+  const marker = warmupMarker(dir, options);
+  const key = await warmupKey(dir, dxVersion, options);
+  const existing = await readIfExists(marker).then((raw) => {
+    try { return raw ? (JSON.parse(raw) as { key?: unknown }).key : undefined; } catch { return undefined; }
+  });
+  if (existing === key) return { logs: '', warmed: false };
+  await fs.rm(marker, { force: true });
+  await atomicWrite(path.join(dir, 'src', 'artifact.rs'), normalizeSource(PLACEHOLDER));
+  await atomicWrite(path.join(dir, 'assets', 'main.css'), DEFAULT_CSS);
+  const sandboxDir = await fs.realpath(dir);
+  const base = buildEnvironment(sandboxDir);
+  const env = isolatedToolchainEnv(sandboxDir, base, base.HOME ?? homedir(), base.TMPDIR ?? path.join(sandboxDir, '.tmp'), false);
+  await fs.mkdir(env.TMPDIR!, { recursive: true });
+  const timeoutMs = Math.max(options.timeoutMs ?? 0, WARMUP_TIMEOUT_MS);
+  const steps: Array<[string, string[], string]> = [
+    [process.platform === 'win32' ? 'cargo.exe' : 'cargo', ['fetch'], 'cargo fetch (warm-up)'],
+    [process.platform === 'win32' ? 'dx.exe' : 'dx', dxArgs(options), 'dx build (warm-up)'],
+  ];
+  let logs = '';
+  for (const [bin, args, label] of steps) {
+    const outcome = await runProcess({ bin, args, cwd: sandboxDir, env }, options, timeoutMs, label, signal, runDir);
+    logs = outcome.logs;
+    if (outcome.error) {
+      if (outcome.error.code === 'BUILD_CANCELLED') return { ...outcome, warmed: false };
+      return {
+        logs, warmed: false,
+        error: { code: outcome.error.code, message: `Dioxus sandbox warm-up failed: ${outcome.error.message}. ${WARMUP_ESCAPE_HATCH}` },
+      };
+    }
+  }
+  await atomicWrite(marker, JSON.stringify({ key, dxVersion, warmedAt: new Date().toISOString() }));
+  return { logs, warmed: true };
+}
+
+/** Offline failures after a cache was cleaned re-arm the warm-up on the next build. */
+const OFFLINE_FAILURE_PATTERN = /but --offline was specified|failed to download|could not download|unable to (?:download|install)|failed to (?:fetch|install) wasm-bindgen/i;
 
 function projectBundleRoot(dir: string, projectId: string): string {
   return path.join(dir, 'previews', createHash('sha256').update(projectId).digest('hex'));
@@ -790,35 +988,104 @@ export async function getDioxusSandboxPreviewDir(
   return stat?.isDirectory() ? dir : null;
 }
 
-async function publishBundle(dir: string, projectId: string, outputDir: string): Promise<string> {
+export interface DioxusSandboxBundleMetadata {
+  /** Project-relative `.rs` file the bundle was built from; absent for inline source. */
+  entry?: string;
+  bundleId: string;
+  builtAt: string;
+}
+
+export interface DioxusSandboxLatestBundle extends DioxusSandboxBundleMetadata {
+  dir: string;
+}
+
+async function readBundleMetadata(root: string, bundleId: string): Promise<DioxusSandboxBundleMetadata | null> {
+  const raw = await readIfExists(path.join(root, `${bundleId}.json`)).catch(() => undefined);
+  if (!raw) return null;
+  try {
+    const meta = JSON.parse(raw) as Partial<DioxusSandboxBundleMetadata> | null;
+    if (!meta || meta.bundleId !== bundleId || typeof meta.builtAt !== 'string') return null;
+    if (meta.entry !== undefined && typeof meta.entry !== 'string') return null;
+    return { bundleId, builtAt: meta.builtAt, ...(meta.entry === undefined ? {} : { entry: meta.entry }) };
+  } catch {
+    return null;
+  }
+}
+
+async function listBundleMetadata(root: string): Promise<DioxusSandboxBundleMetadata[]> {
+  const names = await fs.readdir(root).catch(() => [] as string[]);
+  const metas = await Promise.all(names
+    .filter((name) => name.endsWith('.json') && isDioxusSandboxBundleName(name.slice(0, -5)))
+    .map((name) => readBundleMetadata(root, name.slice(0, -5))));
+  return metas.filter((meta) => meta !== null)
+    .sort((a, b) => b.builtAt.localeCompare(a.builtAt));
+}
+
+/**
+ * The project's latest bundle, or — with `entry` — the newest bundle built
+ * from exactly that project file. Bundles without metadata (inline source,
+ * pre-metadata daemons) never match an entry.
+ */
+export async function getDioxusSandboxLatestBundle(
+  runtimeDataDir: string, projectId: string, options: { entry?: string } = {},
+): Promise<DioxusSandboxLatestBundle | null> {
+  const root = projectBundleRoot(resolveDioxusSandboxDir(runtimeDataDir), projectId);
+  if (options.entry === undefined) {
+    const dir = await getDioxusSandboxPreviewDir(runtimeDataDir, projectId);
+    if (!dir) return null;
+    const bundleId = path.basename(dir);
+    const meta = await readBundleMetadata(root, bundleId);
+    return { dir, bundleId, builtAt: meta?.builtAt ?? '', ...(meta?.entry === undefined ? {} : { entry: meta.entry }) };
+  }
+  for (const meta of await listBundleMetadata(root)) {
+    if (meta.entry !== options.entry) continue;
+    const dir = await getDioxusSandboxPreviewDir(runtimeDataDir, projectId, meta.bundleId);
+    if (dir) return { ...meta, dir };
+  }
+  return null;
+}
+
+async function publishBundle(dir: string, projectId: string, outputDir: string, entry: string | undefined): Promise<string> {
   const root = projectBundleRoot(dir, projectId);
   await fs.mkdir(root, { recursive: true });
   const marker = path.join(root, 'latest');
   const previous = await readIfExists(marker);
   const name = `bundle-${randomUUID()}`;
   const snapshot = path.join(root, name);
+  const metadata: DioxusSandboxBundleMetadata = { ...(entry === undefined ? {} : { entry }), bundleId: name, builtAt: new Date().toISOString() };
   try {
     await fs.cp(outputDir, snapshot, { recursive: true, filter: async (entry) => {
       const stat = await fs.lstat(entry);
       if (!stat.isFile() && !stat.isDirectory()) throw new Error('Preview bundles must contain only regular files and directories');
       return true;
     } });
+    await atomicWrite(path.join(root, `${name}.json`), JSON.stringify(metadata));
     await atomicWrite(marker, name);
   } catch (err) {
     await fs.rm(snapshot, { recursive: true, force: true });
+    await fs.rm(path.join(root, `${name}.json`), { force: true });
     throw err;
   }
   // Bundle-swap grace (P3-3): keep the previous bundle so in-flight iframe
   // sub-resource fetches against its URL keep resolving after a rebuild.
-  // Prune everything older than latest + previous.
+  // P2-4: also keep the newest bundle of each entry so every file's viewer
+  // can find its own preview, bounded to MAX_RETAINED_BUNDLES overall.
   const keep = new Set([name]);
   if (isDioxusSandboxBundleName(previous)) {
     keep.add(previous);
     await atomicWrite(path.join(root, 'previous'), previous);
   }
+  const seenEntries = new Set<string>();
+  for (const meta of await listBundleMetadata(root)) {
+    if (keep.size >= MAX_RETAINED_BUNDLES) break;
+    if (meta.entry === undefined || seenEntries.has(meta.entry)) continue;
+    seenEntries.add(meta.entry);
+    keep.add(meta.bundleId);
+  }
   const entries = await fs.readdir(root).catch(() => [] as string[]);
   for (const entry of entries) {
-    if (!isDioxusSandboxBundleName(entry) || keep.has(entry)) continue;
+    const bundle = entry.endsWith('.json') ? entry.slice(0, -5) : entry;
+    if (!isDioxusSandboxBundleName(bundle) || keep.has(bundle)) continue;
     await fs.rm(path.join(root, entry), { recursive: true, force: true }).catch(() => {});
   }
   return snapshot;
@@ -890,7 +1157,17 @@ export function buildDioxusSandbox(runtimeDataDir: string, options: DioxusSandbo
       const toolchains = await probeToolchains(options.hasBinaryFn ?? hasBinary);
       if (!toolchains.dx) return failure('TOOLCHAIN_MISSING', 'dx CLI not found on PATH; install dioxus-cli (`cargo install dioxus-cli`)');
       if (!toolchains.cargo) return failure('TOOLCHAIN_MISSING', 'cargo not found on PATH; install the Rust toolchain');
-      await ensureWorkspace(dir, options);
+      // P1-1: align the template's `dioxus` requirement with the installed dx.
+      const dxVersion = await (options.dxVersionFn ?? (() => readDxVersion(dir)))();
+      const dioxusVersion = options.dioxusVersion ?? dioxusVersionForDx(dxVersion);
+      await ensureWorkspace(dir, dioxusVersion ? { dioxusVersion } : {});
+      const osSandbox = await detectDioxusOsSandbox(options);
+      if (osSandbox === 'bwrap') {
+        const warmup = await ensureWarmup(dir, options, dxVersion, controller.signal, runDir);
+        logs = warmup.logs;
+        if (warmup.error) return failure(warmup.error.code, warmup.error.message);
+      }
+      if (controller.signal.aborted) return failure('BUILD_CANCELLED', 'Dioxus sandbox is shutting down');
       // A request with a new artifact owns both staged inputs. In particular,
       // missing CSS must not carry the previous project's stylesheet forward.
       if (options.artifact) await stageArtifact(dir, { ...options.artifact, css: options.artifact.css ?? DEFAULT_CSS });
@@ -900,9 +1177,17 @@ export function buildDioxusSandbox(runtimeDataDir: string, options: DioxusSandbo
       // A previous successful build must not pass output checks for this one.
       for (const output of outputs) await fs.rm(output, { force: true, recursive: true });
       if (controller.signal.aborted) return failure('BUILD_CANCELLED', 'Dioxus sandbox is shutting down');
-      const execution = await runDx(dir, options, controller.signal, runDir);
+      const execution = await runDx(dir, options, osSandbox, controller.signal, runDir);
       logs = execution.logs;
-      if (execution.error) return failure(execution.error.code, execution.error.message);
+      if (execution.error) {
+        if (osSandbox === 'bwrap' && execution.error.code === 'BUILD_FAILED' && OFFLINE_FAILURE_PATTERN.test(logs)) {
+          // A cleaned Cargo/dx cache cannot be refilled offline; re-warm next time.
+          await fs.rm(warmupMarker(dir, options), { force: true });
+          return failure('BUILD_FAILED', `${execution.error.message}. The offline toolchain cache may be incomplete; `
+            + `the next build re-runs the template warm-up. ${WARMUP_ESCAPE_HATCH}`);
+        }
+        return failure(execution.error.code, execution.error.message);
+      }
       if (controller.signal.aborted) return failure('BUILD_CANCELLED', 'Dioxus sandbox is shutting down');
       for (const output of outputs) {
         const index = await fs.lstat(path.join(output, 'index.html')).catch(() => null);
@@ -910,7 +1195,8 @@ export function buildDioxusSandbox(runtimeDataDir: string, options: DioxusSandbo
         const realOutput = await fs.realpath(output);
         if (!pathContains(await fs.realpath(dir), realOutput)) throw new Error('Built bundle escaped the sandbox');
         await prepareBundle(dir, realOutput);
-        const outputDir = options.projectId === undefined ? realOutput : await publishBundle(dir, options.projectId, realOutput);
+        const outputDir = options.projectId === undefined ? realOutput
+          : await publishBundle(dir, options.projectId, realOutput, options.artifact ? options.entry : undefined);
         const bundleId = options.projectId === undefined ? null : path.basename(outputDir);
         return { ok: true, outputDir, bundleId, durationMs: Date.now() - started, diagnostics: [], logs };
       }

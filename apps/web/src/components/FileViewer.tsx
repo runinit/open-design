@@ -7155,7 +7155,10 @@ type DioxusBuildState =
   | { status: 'idle' }
   | { status: 'building' }
   | { status: 'ready'; frameUrl: string }
+  // A bundle exists but this browser has no powered preview origin to run it.
   | { status: 'unsupported' }
+  // This client cannot build and no bundle has been built from this file yet.
+  | { status: 'not-built' }
   | { status: 'error'; message: string; logs: string };
 
 // Minimal `dioxus-component` viewer (mirrors the `react-component` Preview/
@@ -7221,10 +7224,14 @@ function DioxusComponentViewer({
         const headers = workspaceContext ? workspaceProjectHeaders(workspaceContext) : undefined;
         const latest = async (): Promise<string | null> => {
           try {
-            const resp = await fetch(`${root}/latest`, { headers, signal: controller.signal, cache: 'no-store' });
+            // Scope the lookup to this file: the daemon keeps bundles for
+            // several entries and must never hand back another file's build.
+            const resp = await fetch(`${root}/latest?entry=${encodeURIComponent(file.name)}`, {
+              headers, signal: controller.signal, cache: 'no-store',
+            });
             if (!resp.ok) return null;
             const body: DioxusSandboxLatestResponse | null = await resp.json();
-            return body?.available === true && typeof body.previewUrl === 'string'
+            return body?.available === true && body.entry === file.name && typeof body.previewUrl === 'string'
               && body.previewUrl.startsWith(`${root}/preview/`) ? body.previewUrl : null;
           } catch {
             // Older daemons and unavailable caches still support building.
@@ -7238,7 +7245,7 @@ function DioxusComponentViewer({
         if (cancelled) return;
         if (remote) {
           if (latestUrl) await showReady(latestUrl);
-          else setBuild({ status: 'unsupported' });
+          else setBuild({ status: 'not-built' });
           return;
         }
         // The daemon cache is project-wide, not tied to this file version.
@@ -7259,6 +7266,8 @@ function DioxusComponentViewer({
             await showReady(fallback);
             return;
           }
+          setBuild({ status: 'not-built' });
+          return;
         }
         const body = await resp.json().catch(() => null);
         if (cancelled || controller.signal.aborted) return;
@@ -7338,9 +7347,11 @@ function DioxusComponentViewer({
             src={workspaceResourceUrl(build.frameUrl, workspaceContext)}
             style={{ width: '100%', height: '100%', border: 0 }}
           />
-        ) : build.status === 'unsupported' ? (
+        ) : build.status === 'unsupported' || build.status === 'not-built' ? (
           <div className="viewer-empty" style={{ color: 'var(--text-muted)', textAlign: 'center', padding: 16 }}>
-            <p role="status">{t('rustPreview.poweredOriginRequired')}</p>
+            <p role="status">
+              {t(build.status === 'not-built' ? 'rustPreview.notBuiltYet' : 'rustPreview.poweredOriginRequired')}
+            </p>
             <Button onClick={() => setMode('source')}>{t('rustPreview.viewSource')}</Button>
           </div>
         ) : build.status === 'error' ? (

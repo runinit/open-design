@@ -4123,6 +4123,7 @@ export const it: Dict = {
   'rustPreview.snapshotDisabled': 'L’acquisizione è disattivata su questo daemon. Chiedi a chi lo gestisce di attivarla.',
   'rustPreview.noMode': 'Non è stata rilevata alcuna modalità di anteprima Rust supportata.',
   'rustPreview.poweredOriginRequired': 'Le anteprime WASM interattive richiedono un’origine locale per le anteprime avanzate.',
+  'rustPreview.notBuiltYet': 'Non è ancora stata generata un’anteprima per questo file. Generala da OpenDesign sul computer che ospita questo progetto.',
   'rustPreview.viewSource': 'Visualizza sorgente',
   'settings.designSystemsRustUiReference': 'Riferimento al registro rust-ui',
   'settings.designSystemsImportRustUi': 'Importa da rust-ui',

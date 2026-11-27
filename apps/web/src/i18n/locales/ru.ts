@@ -4123,6 +4123,7 @@ export const ru: Dict = {
   'rustPreview.snapshotDisabled': 'Съёмка отключена в этом демоне. Попросите владельца демона включить её.',
   'rustPreview.noMode': 'Поддерживаемый режим предпросмотра Rust не найден.',
   'rustPreview.poweredOriginRequired': 'Для интерактивного предпросмотра WASM нужен локальный источник расширенного предпросмотра.',
+  'rustPreview.notBuiltYet': 'Предпросмотр для этого файла ещё не собран. Соберите его в OpenDesign на компьютере, где размещён этот проект.',
   'rustPreview.viewSource': 'Посмотреть исходный код',
   'settings.designSystemsRustUiReference': 'Ссылка на реестр rust-ui',
   'settings.designSystemsImportRustUi': 'Импортировать из rust-ui',

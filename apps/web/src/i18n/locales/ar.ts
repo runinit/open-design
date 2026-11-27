@@ -4134,6 +4134,7 @@ export const ar: Dict = {
   'rustPreview.snapshotDisabled': 'التقاط اللقطات معطّل في هذه الخدمة الخلفية. اطلب من مالكها تفعيله.',
   'rustPreview.noMode': 'لم يُكتشف وضع معاينة Rust مدعوم.',
   'rustPreview.poweredOriginRequired': 'تتطلب معاينات WASM التفاعلية أصلًا محليًا للمعاينة المتقدمة.',
+  'rustPreview.notBuiltYet': 'لم يتم إنشاء معاينة لهذا الملف بعد. أنشئها من OpenDesign على الكمبيوتر الذي يستضيف هذا المشروع.',
   'rustPreview.viewSource': 'عرض الشفرة المصدرية',
   'settings.designSystemsRustUiReference': 'مرجع سجل rust-ui',
   'settings.designSystemsImportRustUi': 'استيراد من rust-ui',

@@ -4123,6 +4123,7 @@ export const uk: Dict = {
   'rustPreview.snapshotDisabled': 'Створення знімків у цьому демоні вимкнено. Попросіть власника демона ввімкнути його.',
   'rustPreview.noMode': 'Підтримуваного режиму попереднього перегляду Rust не виявлено.',
   'rustPreview.poweredOriginRequired': 'Для інтерактивного перегляду WASM потрібне локальне джерело розширеного перегляду.',
+  'rustPreview.notBuiltYet': 'Попередній перегляд для цього файлу ще не зібрано. Зберіть його в OpenDesign на комп’ютері, де розміщено цей проєкт.',
   'rustPreview.viewSource': 'Переглянути вихідний код',
   'settings.designSystemsRustUiReference': 'Посилання на реєстр rust-ui',
   'settings.designSystemsImportRustUi': 'Імпортувати з rust-ui',

@@ -1,4 +1,4 @@
-import { Button, Dialog, DialogFooter, DialogTitle } from '@open-design/components';
+import { Dialog, DialogFooter, DialogTitle } from '@open-design/components';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Dispatch, FormEvent, SetStateAction } from 'react';
 import { useT } from '../i18n';
@@ -346,39 +346,28 @@ export function DesignSystemsSection({
                 <div
                   role="group"
                   aria-label={t('settings.designSystemsSource')}
-                  style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--spacing-4, 4px)' }}
+                  className="seg-control library-import-source-control"
                 >
-                  <div className="seg-control library-import-source-control">
-                    {([
-                      ['local', 'settings.designSystemsSourceLocal'],
-                      ['github', 'settings.designSystemsSourceGithub'],
-                      ['shadcn', 'settings.designSystemsSourceShadcn'],
-                    ] as const).map(([source, label]) => (
-                      <button
-                        key={source}
-                        type="button"
-                        className={importSource === source ? 'active' : ''}
-                        aria-pressed={importSource === source}
-                        onClick={() => {
-                          setImportSource(source);
-                          clearImportFeedback();
-                        }}
-                      >
-                        {t(label)}
-                      </button>
-                    ))}
-                  </div>
-                  <Button
-                    size="sm"
-                    variant={importSource === 'rust-ui' ? 'secondary' : 'ghost'}
-                    aria-pressed={importSource === 'rust-ui'}
-                    onClick={() => {
-                      setImportSource('rust-ui');
-                      clearImportFeedback();
-                    }}
-                  >
-                    rust-ui
-                  </Button>
+                  {([
+                    ['local', t('settings.designSystemsSourceLocal')],
+                    ['github', t('settings.designSystemsSourceGithub')],
+                    ['shadcn', t('settings.designSystemsSourceShadcn')],
+                    // Registry brand name, intentionally not translated.
+                    ['rust-ui', 'rust-ui'],
+                  ] as const).map(([source, label]) => (
+                    <button
+                      key={source}
+                      type="button"
+                      className={importSource === source ? 'active' : ''}
+                      aria-pressed={importSource === source}
+                      onClick={() => {
+                        setImportSource(source);
+                        clearImportFeedback();
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
               </div>
               <div className="library-import-row">

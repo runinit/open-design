@@ -173,6 +173,20 @@ describe('DesignSystemsSection rename (issue #2811)', () => {
     expect(screen.queryByRole('button', { name: /Rename Linear/i })).toBeNull();
   });
 
+  it('renders all four import sources in one segmented control', async () => {
+    render(<DesignSystemsSection cfg={cfg} setCfg={() => {}} />);
+    await screen.findByText('Linear');
+    const control = document.querySelector('.library-install-form .library-import-source-control');
+    expect(control?.getAttribute('role')).toBe('group');
+    const buttons = Array.from(control!.querySelectorAll('button'));
+    expect(buttons.map((button) => button.textContent)).toEqual(['Local', 'GitHub', 'shadcn', 'rust-ui']);
+    expect(buttons.map((button) => button.getAttribute('aria-pressed'))).toEqual(['true', 'false', 'false', 'false']);
+    fireEvent.click(buttons[3]!);
+    expect(buttons[3]!.className).toBe('active');
+    expect(buttons[3]!.getAttribute('aria-pressed')).toBe('true');
+    expect(buttons[0]!.className).toBe('');
+  });
+
   it('keeps segmented control columns in sync with rendered buttons', async () => {
     render(<DesignSystemsSection cfg={cfg} setCfg={() => {}} />);
 

@@ -4123,6 +4123,7 @@ export const id: Dict = {
   'rustPreview.snapshotDisabled': 'Pengambilan cuplikan dinonaktifkan pada daemon ini. Minta pemilik daemon untuk mengaktifkannya.',
   'rustPreview.noMode': 'Tidak ada mode pratinjau Rust yang didukung.',
   'rustPreview.poweredOriginRequired': 'Pratinjau WASM interaktif memerlukan origin lokal untuk pratinjau lanjutan.',
+  'rustPreview.notBuiltYet': 'Belum ada pratinjau yang dibuat untuk file ini. Buat dari OpenDesign di komputer yang menghosting proyek ini.',
   'rustPreview.viewSource': 'Lihat kode sumber',
   'settings.designSystemsRustUiReference': 'Referensi registri rust-ui',
   'settings.designSystemsImportRustUi': 'Impor dari rust-ui',

@@ -4123,6 +4123,7 @@ export const ko: Dict = {
   'rustPreview.snapshotDisabled': '이 데몬에서는 캡처가 비활성화되어 있습니다. 데몬 소유자에게 활성화를 요청하세요.',
   'rustPreview.noMode': '지원되는 Rust 미리 보기 모드를 찾을 수 없습니다.',
   'rustPreview.poweredOriginRequired': '대화형 WASM 미리 보기에는 로컬 고급 미리 보기 출처가 필요합니다.',
+  'rustPreview.notBuiltYet': '이 파일의 미리 보기가 아직 빌드되지 않았습니다. 이 프로젝트를 호스팅하는 컴퓨터의 OpenDesign에서 빌드하세요.',
   'rustPreview.viewSource': '소스 보기',
   'settings.designSystemsRustUiReference': 'rust-ui 레지스트리 참조',
   'settings.designSystemsImportRustUi': 'rust-ui에서 가져오기',

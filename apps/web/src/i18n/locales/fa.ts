@@ -4134,6 +4134,7 @@ export const fa: Dict = {
   'rustPreview.snapshotDisabled': 'ثبت تصویر در این سرویس پس‌زمینه غیرفعال است. از مالک سرویس بخواهید آن را فعال کند.',
   'rustPreview.noMode': 'هیچ حالت پشتیبانی‌شده‌ای برای پیش‌نمایش Rust یافت نشد.',
   'rustPreview.poweredOriginRequired': 'پیش‌نمایش تعاملی WASM به یک مبدأ محلی برای پیش‌نمایش پیشرفته نیاز دارد.',
+  'rustPreview.notBuiltYet': 'هنوز پیش‌نمایشی برای این فایل ساخته نشده است. آن را از OpenDesign روی رایانه‌ای که این پروژه را میزبانی می‌کند بسازید.',
   'rustPreview.viewSource': 'نمایش کد منبع',
   'settings.designSystemsRustUiReference': 'مرجع رجیستری rust-ui',
   'settings.designSystemsImportRustUi': 'وارد کردن از rust-ui',

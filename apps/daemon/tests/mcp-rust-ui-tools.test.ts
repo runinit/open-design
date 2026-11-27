@@ -189,6 +189,64 @@ describe('Rust UI MCP tools', () => {
     });
   });
 
+  describe('dioxus_sandbox_latest', () => {
+    const latestPath = `${PROJECT_PATH}/dioxus-sandbox/latest`;
+    const bundle = { available: true, bundleId: 'bundle-1', entry: 'src/a.rs', previewUrl: `${PROJECT_PATH}/dioxus-sandbox/preview/bundle-1/index.html` };
+
+    it('advertises a read-only project tool with an optional entry', () => {
+      const tool = localMcpToolDefinitions().find((entry) => entry.name === 'dioxus_sandbox_latest');
+      expect(tool?.inputSchema).toMatchObject({ type: 'object', additionalProperties: false, required: ['project'] });
+      expect(Object.keys(tool?.inputSchema.properties ?? {}).sort()).toEqual(['entry', 'project']);
+      expect(tool?.annotations).toMatchObject({ readOnlyHint: true, idempotentHint: true });
+    });
+
+    it.each([
+      [{}, latestPath, { available: false }],
+      [{ entry: 'src/a.rs' }, `${latestPath}?entry=src%2Fa.rs`, bundle],
+    ] as const)('GETs the latest bundle with %j as query parameters', async (args, path, result) => {
+      await withMockDaemon(path, 200, result, async (baseUrl, requests) => {
+        const response = await handleMcpToolCall(baseUrl, 'dioxus_sandbox_latest', { project: 'Rust', ...args });
+        expect(response.isError).not.toBe(true);
+        expect(response.structuredContent).toEqual({ ...result, resolvedProject: PROJECT });
+        const request = requests.at(-1)!;
+        expect(request).toMatchObject({ method: 'GET', path, body: undefined });
+        expect(request.headers).toMatchObject({ 'x-od-workspace-id': 'rust-workspace', 'x-od-workspace-member-id': 'member' });
+      });
+    });
+
+    it('rejects a non-string entry before calling HTTP', async () => {
+      await withMockDaemon('/unexpected', 200, {}, async (baseUrl, requests) => {
+        expect(await handleMcpToolCall(baseUrl, 'dioxus_sandbox_latest', { project: 'Rust', entry: 42 })).toMatchObject({
+          isError: true, content: [{ type: 'text', text: expect.stringContaining('entry must be a string') }],
+        });
+        expect(requests).toEqual([]);
+      });
+    });
+
+    it('formats an invalid entry daemon failure as an MCP error', async () => {
+      const path = `${latestPath}?entry=..%2Fx.rs`;
+      await withMockDaemon(path, 400, { error: { code: 'BAD_REQUEST', message: 'entry must be a relative .rs path' } }, async (baseUrl) => {
+        expect(await handleMcpToolCall(baseUrl, 'dioxus_sandbox_latest', { project: 'Rust', entry: '../x.rs' })).toMatchObject({
+          isError: true,
+          content: [{ type: 'text', text: `daemon 400 on ${baseUrl}${path}: BAD_REQUEST: entry must be a relative .rs path` }],
+        });
+      });
+    });
+
+    it('retries after daemon recovery because it is read-only', async () => {
+      const lost = { isError: true, content: [{ type: 'text' as const, text: 'cannot reach the OpenDesign daemon' }] };
+      const recovered = { content: [{ type: 'text' as const, text: 'recovered' }] };
+      const handler = vi.fn().mockResolvedValueOnce(lost).mockResolvedValueOnce(recovered);
+      const daemon = createMcpDaemonTarget({
+        daemonUrl: 'http://127.0.0.1:9999',
+        resolveDaemonUrl: vi.fn().mockResolvedValueOnce('http://127.0.0.1:9999').mockResolvedValueOnce('http://127.0.0.1:9998'),
+      });
+      expect(await daemon.call('dioxus_sandbox_latest', { project: 'Rust' }, handler)).toEqual(recovered);
+      expect(handler).toHaveBeenCalledTimes(2);
+      expect(handler).toHaveBeenLastCalledWith('http://127.0.0.1:9998');
+    });
+  });
+
   it.each(CASES)('retries $name after daemon recovery only if it is read-only', async ({ name, body }) => {
     const lost = { isError: true, content: [{ type: 'text' as const, text: 'cannot reach the OpenDesign daemon' }] };
     const recovered = { content: [{ type: 'text' as const, text: 'recovered' }] };

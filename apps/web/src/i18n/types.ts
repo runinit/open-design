@@ -815,6 +815,7 @@ export interface Dict {
   'rustPreview.snapshotDisabled': string;
   'rustPreview.noMode': string;
   'rustPreview.poweredOriginRequired': string;
+  'rustPreview.notBuiltYet': string;
   'rustPreview.viewSource': string;
   'settings.designSystemsRustUiReference': string;
   'settings.designSystemsImportRustUi': string;

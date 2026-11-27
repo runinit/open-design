@@ -4123,6 +4123,7 @@ export const fr: Dict = {
   'rustPreview.snapshotDisabled': 'La capture est désactivée sur ce démon. Demandez à son propriétaire de l’activer.',
   'rustPreview.noMode': 'Aucun mode d’aperçu Rust compatible n’a été détecté.',
   'rustPreview.poweredOriginRequired': 'Les aperçus WASM interactifs nécessitent une origine locale d’aperçu avancé.',
+  'rustPreview.notBuiltYet': 'Aucun aperçu n’a encore été généré pour ce fichier. Générez-le depuis OpenDesign sur l’ordinateur qui héberge ce projet.',
   'rustPreview.viewSource': 'Voir le code source',
   'settings.designSystemsRustUiReference': 'Référence du registre rust-ui',
   'settings.designSystemsImportRustUi': 'Importer depuis rust-ui',

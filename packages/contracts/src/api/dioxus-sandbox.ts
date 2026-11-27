@@ -30,9 +30,20 @@ export interface DioxusSandboxStatusResponse {
   osSandbox: DioxusOsSandbox;
 }
 
+/**
+ * `GET /api/projects/:id/dioxus-sandbox/latest[?entry=<relative .rs path>]`.
+ * Without `entry` it reports the project's most recent bundle. With `entry`
+ * it reports a bundle only when one was built from exactly that entry, so a
+ * viewer for `a.rs` never renders the bundle built from `b.rs`.
+ */
 export type DioxusSandboxLatestResponse =
   | { available: false }
-  | { available: true; bundleId: string; previewUrl: string };
+  | { available: true; bundleId: string; previewUrl: string; entry?: string };
+
+export interface DioxusSandboxLatestQuery {
+  /** Project-relative `.rs` entry the bundle must have been built from. */
+  entry?: string;
+}
 
 export interface DioxusSandboxBuildRequest {
   /** Project-relative `.rs` entry resolved through the project file resolver. */

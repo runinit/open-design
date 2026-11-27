@@ -114,6 +114,7 @@ interface McpToolCallResult {
 
 const SAFE_MCP_DAEMON_RETRY_CALLS = new Set([
   'dev_preview_status',
+  'dioxus_sandbox_latest',
   'dioxus_sandbox_status',
   'get_active_context',
   'get_artifact',
@@ -406,6 +407,15 @@ const RUST_UI_TOOL_ROUTES = new Map<string, RustUiToolRoute>(Object.entries({
     title: 'Check Dioxus sandbox',
     description: 'Check the local Dioxus sandbox and toolchain availability.',
     summary: 'Read the Dioxus sandbox status.',
+  },
+  dioxus_sandbox_latest: {
+    path: '/dioxus-sandbox/latest', scope: 'project', method: 'GET',
+    title: 'Find latest Dioxus preview',
+    description: 'Find the most recent built Dioxus sandbox preview for a project, optionally only one built from a specific .rs entry.',
+    summary: 'Read the latest Dioxus sandbox preview.',
+    properties: {
+      entry: { type: 'string', description: 'Project-relative .rs entry; only a bundle built from exactly this file matches.' },
+    },
   },
   dioxus_sandbox_build: {
     path: '/dioxus-sandbox/build', scope: 'project', method: 'POST',
@@ -2531,7 +2541,10 @@ async function callRustUiTool(
   const headers = workspace?.headers;
   const project = tool.scope === 'project' ? await resolveProjectArg(baseUrl, args.project, headers) : null;
   const prefix = project ? `/api/projects/${encodeURIComponent(project.id)}` : '';
-  const url = `${baseUrl}${prefix}${tool.path}`;
+  // GET tools carry their inputs as query parameters.
+  const query = tool.method === 'GET' ? new URLSearchParams(Object.keys(tool.properties ?? {})
+    .flatMap((key): [string, string][] => typeof args[key] === 'string' ? [[key, args[key] as string]] : [])).toString() : '';
+  const url = `${baseUrl}${prefix}${tool.path}${query ? `?${query}` : ''}`;
   const response = await fetch(url, tool.method === 'GET' ? (headers ? { headers } : undefined) : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },

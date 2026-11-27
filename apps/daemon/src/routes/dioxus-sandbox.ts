@@ -7,6 +7,7 @@ import { pathContains } from '@open-design/platform';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
 import {
   buildDioxusSandbox,
+  getDioxusSandboxLatestBundle,
   getDioxusSandboxPreviewDir,
   getDioxusSandboxStatus,
   isDioxusSandboxBundleName,
@@ -34,13 +35,17 @@ export interface RegisterDioxusSandboxRoutesDeps extends RouteDeps<'db'> {
   };
   authorizeProjectRequest: AuthorizeProjectRequest;
   isDaemonShuttingDown?: () => boolean;
-  buildOptions?: Omit<DioxusSandboxBuildOptions, 'artifact' | 'projectId' | 'release'>;
+  buildOptions?: Omit<DioxusSandboxBuildOptions, 'artifact' | 'projectId' | 'release' | 'entry'>;
 }
 
 function isRelativeFile(file: string): boolean {
   return !path.posix.isAbsolute(file) && !path.win32.isAbsolute(file)
     && !/[:\\\0]/.test(file)
     && file.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+function isRustEntry(entry: unknown): entry is string {
+  return typeof entry === 'string' && isRelativeFile(entry) && /\.rs$/i.test(entry);
 }
 
 function failureStatus(error: unknown): 400 | 404 | 413 {
@@ -122,16 +127,23 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
     const projectId = req.params.id;
     if (!getProject(deps.db, projectId)) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
     if (!await authorizeProjectRequest(req, res, projectId, { mode: 'read' })) return;
+    const entry = req.query?.entry;
+    if (entry !== undefined && !isRustEntry(entry)) {
+      return sendApiError(res, 400, 'BAD_REQUEST', 'entry must be a relative .rs path');
+    }
     res.setHeader('Cache-Control', 'no-store');
-    const bundle = await getDioxusSandboxPreviewDir(runtimeDataDir, projectId);
+    // P2-4: with `entry`, only a bundle built from exactly that file counts,
+    // so one file's viewer never renders another file's preview.
+    const bundle = await getDioxusSandboxLatestBundle(runtimeDataDir, projectId, entry === undefined ? {} : { entry });
     if (bundle) {
       const [realSandbox, realBundle, index] = await Promise.all([
-        fs.realpath(sandboxDir), fs.realpath(bundle), fs.lstat(path.join(bundle, 'index.html')),
+        fs.realpath(sandboxDir), fs.realpath(bundle.dir), fs.lstat(path.join(bundle.dir, 'index.html')),
       ]).catch(() => []);
       if (realSandbox && realBundle && index?.isFile() && pathContains(realSandbox, realBundle)) {
-        const bundleId = path.basename(bundle);
+        const { bundleId } = bundle;
         return res.json({
           available: true, bundleId, previewUrl: pinnedBundleUrl(projectId, bundleId),
+          ...(bundle.entry === undefined ? {} : { entry: bundle.entry }),
         } satisfies DioxusSandboxLatestResponse);
       }
     }
@@ -148,7 +160,7 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
     if (!await authorizeProjectRequest(req, res, projectId, { mode: 'write', capability: 'writeFiles' })) return;
 
     const { entry, sourceRs, css, release }: DioxusSandboxBuildRequest = req.body ?? {};
-    if (entry !== undefined && (typeof entry !== 'string' || !isRelativeFile(entry) || !/\.rs$/i.test(entry))) {
+    if (entry !== undefined && !isRustEntry(entry)) {
       return sendApiError(res, 400, 'BAD_REQUEST', 'entry must be a relative .rs path');
     }
     if (sourceRs !== undefined && (typeof sourceRs !== 'string' || !sourceRs.trim())) {
@@ -198,6 +210,8 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
       projectId,
       release: release === true,
       artifact: { sourceRs: source, ...(css === undefined ? {} : { css }) },
+      // Only a bundle compiled from the file itself is that entry's preview.
+      ...(sourceRs === undefined && entry !== undefined ? { entry } : {}),
       signal: disconnect.signal,
     });
     if (disconnect.signal.aborted && !res.writableEnded) return;

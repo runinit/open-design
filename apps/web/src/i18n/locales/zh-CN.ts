@@ -4328,6 +4328,7 @@ export const zhCN: Dict = {
   "rustPreview.snapshotDisabled": "此守护进程未启用快照捕获。请联系守护进程的所有者启用。",
   "rustPreview.noMode": "未检测到受支持的 Rust 预览模式。",
   "rustPreview.poweredOriginRequired": "交互式 WASM 预览需要本地增强预览源。",
+  "rustPreview.notBuiltYet": "此文件尚未构建预览。请在托管此项目的电脑上通过 OpenDesign 构建。",
   "rustPreview.viewSource": "查看源代码",
   "settings.designSystemsRustUiReference": "rust-ui 注册表引用",
   "settings.designSystemsImportRustUi": "从 rust-ui 导入",

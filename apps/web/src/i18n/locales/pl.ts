@@ -4123,6 +4123,7 @@ export const pl: Dict = {
   'rustPreview.snapshotDisabled': 'Przechwytywanie jest wyłączone w tym demonie. Poproś jego właściciela o włączenie.',
   'rustPreview.noMode': 'Nie wykryto obsługiwanego trybu podglądu Rust.',
   'rustPreview.poweredOriginRequired': 'Interaktywny podgląd WASM wymaga lokalnego źródła zaawansowanego podglądu.',
+  'rustPreview.notBuiltYet': 'Dla tego pliku nie zbudowano jeszcze podglądu. Zbuduj go w OpenDesign na komputerze, na którym hostowany jest ten projekt.',
   'rustPreview.viewSource': 'Wyświetl kod źródłowy',
   'settings.designSystemsRustUiReference': 'Odwołanie do rejestru rust-ui',
   'settings.designSystemsImportRustUi': 'Importuj z rust-ui',

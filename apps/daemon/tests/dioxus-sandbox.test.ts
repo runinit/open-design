@@ -12,11 +12,14 @@ import {
   buildDioxusSandbox,
   buildOsSandboxedSpawn,
   detectDioxusOsSandbox,
+  dioxusVersionForDx,
   ensureDioxusSandbox,
+  getDioxusSandboxLatestBundle,
   getDioxusSandboxPreviewDir,
   getDioxusSandboxStatus,
   normalizeDioxusArtifactSource,
   reapLeftoverDioxusSandboxProcesses,
+  resetDioxusSandboxProbesForTests,
   resolveDioxusSandboxDir,
   resolveDioxusSandboxRunDir,
   shutdownDioxusSandbox,
@@ -252,16 +255,33 @@ describe('Dioxus OS sandbox', () => {
     const dx = path.join(dxDir, 'dx');
     const dir = path.join(root, 'sandbox');
     const ambientTmp = path.join(root, 'outside-tmp');
-    await Promise.all([cargo, rustup, dxDir, dir, ambientTmp].map((p) => fs.mkdir(p, { recursive: true })));
+    const cargoChildren = ['bin', 'registry', 'git'].map((child) => path.join(cargo, child));
+    // P2-2: a PATH shim directory whose cargo/rustc symlink into a separate toolchain prefix.
+    const shim = path.join(root, 'shim');
+    const prefixBin = path.join(root, 'toolchain', 'bin');
+    await Promise.all([...cargoChildren, rustup, dxDir, dir, ambientTmp, shim, prefixBin].map((p) => fs.mkdir(p, { recursive: true })));
     await fs.writeFile(dx, '', { mode: 0o755 });
-    const env = { HOME: home, CARGO_HOME: cargo, RUSTUP_HOME: rustup, TMPDIR: ambientTmp, PATH: dxDir };
+    for (const secret of ['credentials.toml', 'config.toml']) await fs.writeFile(path.join(cargo, secret), 'token = "secret"');
+    for (const tool of ['cargo', 'rustc']) {
+      await fs.writeFile(path.join(prefixBin, tool), '', { mode: 0o755 });
+      await fs.symlink(path.join(prefixBin, tool), path.join(shim, tool));
+    }
+    const env = { HOME: home, CARGO_HOME: cargo, RUSTUP_HOME: rustup, TMPDIR: ambientTmp, PATH: [dxDir, shim].join(path.delimiter) };
     const args = ['build', '--platform', 'web'];
     const linux = await buildOsSandboxedSpawn('dx', args, dir, env, { osSandbox: 'bwrap' });
     expect(linux).toMatchObject({ bin: 'bwrap', cwd: dir, env: { TMPDIR: '/tmp', CARGO_NET_OFFLINE: 'true' } });
+    for (const flag of ['--unshare-net', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try', '--die-with-parent']) {
+      expect(linux.args).toContain(flag);
+    }
     const mounts = linux.args.flatMap((arg, i) => ['--ro-bind', '--ro-bind-try', '--bind'].includes(arg) ? [linux.args[i + 1]] : []);
-    expect(mounts).toContain(cargo);
+    // P2-1: only the toolchain children of CARGO_HOME, never its root with credentials/config.
+    for (const child of cargoChildren) expect(mounts).toContain(child);
+    expect(mounts).not.toContain(cargo);
+    expect(mounts.some((mount) => mount?.endsWith('credentials.toml') || mount?.endsWith('config.toml'))).toBe(false);
     expect(mounts).toContain(rustup);
     expect(mounts).toContain(dxDir);
+    expect(mounts).toContain(shim);
+    expect(mounts).toContain(prefixBin);
     expect(mounts).not.toContain(home);
     expect(mounts).not.toContain('/etc');
     expect(mounts).not.toContain(ambientTmp);
@@ -271,8 +291,9 @@ describe('Dioxus OS sandbox', () => {
     expect(mac).toMatchObject({ bin: 'sandbox-exec', cwd: dir, env: { TMPDIR: dir, CARGO_NET_OFFLINE: 'true' } });
     const profile = mac.args[1]!;
     expect(profile).toContain('(deny default)');
-    for (const allowed of [cargo, rustup, dxDir, dir]) expect(profile).toContain(`(subpath ${JSON.stringify(allowed)})`);
+    for (const allowed of [...cargoChildren, rustup, dxDir, dir, prefixBin]) expect(profile).toContain(`(subpath ${JSON.stringify(allowed)})`);
     expect(profile).not.toContain(`(subpath ${JSON.stringify(home)})`);
+    expect(profile).not.toContain(`(subpath ${JSON.stringify(cargo)})`);
     expect(profile).not.toContain(ambientTmp);
     expect(mac.args.slice(2)).toEqual([dx, ...args]);
 
@@ -280,6 +301,179 @@ describe('Dioxus OS sandbox', () => {
     await fs.symlink(home, alias);
     await expect(buildOsSandboxedSpawn('dx', args, dir, { ...env, CARGO_HOME: alias }, { osSandbox: 'bwrap' }))
       .rejects.toThrow('cannot expose a home directory');
+    // P2-2: a cargo that lives directly in HOME would mount HOME itself.
+    await fs.writeFile(path.join(home, 'cargo'), '', { mode: 0o755 });
+    await expect(buildOsSandboxedSpawn('dx', args, dir, { ...env, PATH: [dxDir, home].join(path.delimiter) }, { osSandbox: 'bwrap' }))
+      .rejects.toThrow('cannot expose a home directory');
+  });
+
+  it.skipIf(process.platform === 'win32')('caches only a successful capability probe and warns on fallback', async () => {
+    const bin = await fs.mkdtemp(path.join(runtimeDataDir, 'probe-bin-'));
+    const counter = path.join(bin, 'count');
+    // Fails, then succeeds once, then would fail again: a cached success must not re-run it.
+    await fs.writeFile(path.join(bin, 'bwrap'), [
+      '#!/bin/sh', `c=$(cat "${counter}" 2>/dev/null || echo 0)`, `echo $((c + 1)) > "${counter}"`, '[ "$c" -eq 1 ]', '',
+    ].join('\n'), { mode: 0o755 });
+    const originalPath = process.env.PATH;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    resetDioxusSandboxProbesForTests();
+    process.env.PATH = [bin, originalPath].join(path.delimiter);
+    try {
+      const linux = { platform: 'linux', env: {} } as const;
+      await expect(detectDioxusOsSandbox(linux)).resolves.toBe('none');
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('OD_DIOXUS_OS_SANDBOX=none'));
+      await expect(detectDioxusOsSandbox(linux)).resolves.toBe('bwrap');
+      await expect(detectDioxusOsSandbox(linux)).resolves.toBe('bwrap');
+      expect(await fs.readFile(counter, 'utf8')).toBe('2\n');
+      warn.mockClear();
+      await expect(detectDioxusOsSandbox({ ...linux, env: { OD_DIOXUS_OS_SANDBOX: 'none' } })).resolves.toBe('none');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      process.env.PATH = originalPath;
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('Dioxus sandbox dx version alignment (P1-1)', () => {
+  it.each([
+    ['dioxus 0.7.10 (57d6794)', '0.7'],
+    ['dioxus 0.6.3 (abc)', '0.6'],
+    ['dx 0.8.0-alpha.1', '0.8'],
+    ['dioxus 0.5.1', '0.6'],
+    ['not a version', null],
+    [null, null],
+  ] as const)('maps %j to %j', (output, version) => {
+    expect(dioxusVersionForDx(output)).toBe(version);
+  });
+
+  it('writes the template for the installed dx unless a version is explicit', async () => {
+    const cargo = path.join(resolveDioxusSandboxDir(runtimeDataDir), 'Cargo.toml');
+    const spawnFn = () => {
+      const { child, process } = fakeChild();
+      queueMicrotask(() => child.emit('close', 1, null));
+      return process;
+    };
+    await buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn, dxVersionFn: async () => 'dioxus 0.7.10 (57d6794)' });
+    expect(await fs.readFile(cargo, 'utf8')).toContain('dioxus = { version = "0.7", features = ["web"] }');
+    await buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn, dxVersionFn: async () => 'dioxus 0.7.10', dioxusVersion: '0.6' });
+    expect(await fs.readFile(cargo, 'utf8')).toContain('dioxus = { version = "0.6", features = ["web"] }');
+    // An undetectable dx keeps the current template version.
+    await buildDioxusSandbox(runtimeDataDir, { ...toolchain, spawnFn, dxVersionFn: async () => null });
+    expect(await fs.readFile(cargo, 'utf8')).toContain('dioxus = { version = "0.6", features = ["web"] }');
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('Dioxus sandbox bwrap template warm-up (P1-1)', () => {
+  const PLACEHOLDER_TEXT = 'Build a Dioxus component to preview it here.';
+  let originalPath: string | undefined;
+  let originalToken: string | undefined;
+
+  beforeEach(async () => {
+    // bwrap specs resolve a real dx on PATH; a stub is enough for a fake spawn.
+    const bin = path.join(runtimeDataDir, 'stub-bin');
+    await fs.mkdir(bin, { recursive: true });
+    await fs.writeFile(path.join(bin, 'dx'), '#!/bin/sh\n', { mode: 0o755 });
+    originalPath = process.env.PATH;
+    originalToken = process.env.OD_API_TOKEN;
+    process.env.PATH = [bin, originalPath].join(path.delimiter);
+    process.env.OD_API_TOKEN = 'daemon-secret-token';
+  });
+
+  afterEach(() => {
+    process.env.PATH = originalPath;
+    if (originalToken === undefined) delete process.env.OD_API_TOKEN;
+    else process.env.OD_API_TOKEN = originalToken;
+  });
+
+  interface Call { bin: string; args: string[]; env: NodeJS.ProcessEnv; source: string }
+
+  function recordingSpawn(calls: Call[], fail?: (call: Call) => number | null) {
+    return vi.fn<NonNullable<DioxusSandboxBuildOptions['spawnFn']>>((bin, args, options) => {
+      const cwd = options.cwd as string;
+      const call = { bin, args, env: options.env as NodeJS.ProcessEnv, source: readFileSync(path.join(cwd, 'src', 'artifact.rs'), 'utf8') };
+      calls.push(call);
+      const { child, process } = fakeChild();
+      const code = fail?.(call) ?? 0;
+      void (code === 0 && bin !== 'cargo' ? writeBundle(cwd, bin) : Promise.resolve())
+        .then(() => child.emit('close', code, null), (err: unknown) => child.emit('error', err));
+      return process;
+    });
+  }
+
+  const bwrapOptions = { hasBinaryFn, osSandbox: 'bwrap', probe: async () => true, dxVersionFn: async () => 'dioxus 0.7.10 (57d6794)' } as const;
+
+  it('warms the template with network once, without user code or daemon secrets, then builds offline', async () => {
+    const calls: Call[] = [];
+    const spawnFn = recordingSpawn(calls);
+    const dir = await fs.realpath(await ensureDioxusSandbox(runtimeDataDir));
+    // A previous user's source must not be compiled while the network is up.
+    await stageDioxusArtifact(runtimeDataDir, artifact('previous user component'));
+    const first = await buildDioxusSandbox(runtimeDataDir, { ...bwrapOptions, spawnFn, artifact: artifact('user component'), projectId: 'p1' });
+    expect(first).toMatchObject({ ok: true });
+    expect(calls.map(({ bin, args }) => [bin, args[0]])).toEqual([['cargo', 'fetch'], ['dx', 'build'], ['bwrap', '--unshare-net']]);
+    for (const warm of calls.slice(0, 2)) {
+      expect(warm.source).toContain(PLACEHOLDER_TEXT);
+      expect(warm.source).not.toContain('user component');
+      expect(warm.env).toMatchObject({ HOME: dir, CARGO_TARGET_DIR: path.join(dir, 'target'), XDG_DATA_HOME: path.join(dir, '.local', 'share') });
+      expect(warm.env.CARGO_NET_OFFLINE).toBeUndefined();
+      expect(Object.values(warm.env)).not.toContain('daemon-secret-token');
+    }
+    const sandboxed = calls[2]!;
+    expect(sandboxed.source).toContain('user component');
+    expect(sandboxed.env).toMatchObject({ CARGO_NET_OFFLINE: 'true', XDG_DATA_HOME: path.join(dir, '.local', 'share') });
+    expect(Object.values(sandboxed.env)).not.toContain('daemon-secret-token');
+    expect(await fs.readFile(path.join(dir, 'Cargo.toml'), 'utf8')).toContain('version = "0.7"');
+    expect(JSON.parse(await fs.readFile(path.join(dir, '.od-warmup-debug.json'), 'utf8'))).toMatchObject({ dxVersion: 'dioxus 0.7.10 (57d6794)' });
+
+    calls.length = 0;
+    expect(await buildDioxusSandbox(runtimeDataDir, { ...bwrapOptions, spawnFn, artifact: artifact('second'), projectId: 'p1' }))
+      .toMatchObject({ ok: true });
+    expect(calls.map(({ bin }) => bin)).toEqual(['bwrap']);
+
+    // A dx upgrade changes the template and re-arms the warm-up.
+    calls.length = 0;
+    await buildDioxusSandbox(runtimeDataDir, { ...bwrapOptions, spawnFn, dxVersionFn: async () => 'dioxus 0.7.11', artifact: artifact('third') });
+    expect(calls.map(({ bin }) => bin)).toEqual(['cargo', 'dx', 'bwrap']);
+  });
+
+  it('fails with the OD_DIOXUS_OS_SANDBOX=none escape hatch when warm-up cannot reach the network', async () => {
+    const calls: Call[] = [];
+    const spawnFn = recordingSpawn(calls, ({ bin }) => bin === 'cargo' ? 101 : null);
+    const result = await buildDioxusSandbox(runtimeDataDir, { ...bwrapOptions, spawnFn, artifact: artifact('user component') });
+    expect(result).toMatchObject({ ok: false, code: 'BUILD_FAILED', message: expect.stringContaining('OD_DIOXUS_OS_SANDBOX=none') });
+    expect(result.ok === false && result.message).toContain('warm-up failed');
+    expect(calls.map(({ bin }) => bin)).toEqual(['cargo']);
+    const dir = resolveDioxusSandboxDir(runtimeDataDir);
+    await expect(fs.access(path.join(dir, '.od-warmup-debug.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await fs.readFile(path.join(dir, 'src', 'artifact.rs'), 'utf8')).toContain(PLACEHOLDER_TEXT);
+  });
+
+  it('re-arms the warm-up when an offline build reports a missing cache', async () => {
+    const calls: Call[] = [];
+    let offlineFailure = false;
+    const spawnFn = vi.fn<NonNullable<DioxusSandboxBuildOptions['spawnFn']>>((bin, args, options) => {
+      const cwd = options.cwd as string;
+      calls.push({ bin, args, env: options.env as NodeJS.ProcessEnv, source: '' });
+      const { child, process } = fakeChild();
+      if (bin === 'bwrap' && offlineFailure) {
+        queueMicrotask(() => {
+          child.stderr.write('error: failed to download `serde v1.0.0`\nattempting to make an HTTP request, but --offline was specified');
+          child.emit('close', 101, null);
+        });
+      } else {
+        void (bin === 'cargo' ? Promise.resolve() : writeBundle(cwd, bin)).then(() => child.emit('close', 0, null));
+      }
+      return process;
+    });
+    expect(await buildDioxusSandbox(runtimeDataDir, { ...bwrapOptions, spawnFn, artifact: artifact('a') })).toMatchObject({ ok: true });
+    offlineFailure = true;
+    const failed = await buildDioxusSandbox(runtimeDataDir, { ...bwrapOptions, spawnFn, artifact: artifact('b') });
+    expect(failed).toMatchObject({ ok: false, code: 'BUILD_FAILED', message: expect.stringContaining('OD_DIOXUS_OS_SANDBOX=none') });
+    offlineFailure = false;
+    calls.length = 0;
+    expect(await buildDioxusSandbox(runtimeDataDir, { ...bwrapOptions, spawnFn, artifact: artifact('c') })).toMatchObject({ ok: true });
+    expect(calls.map(({ bin }) => bin)).toEqual(['cargo', 'dx', 'bwrap']);
   });
 });
 
@@ -562,6 +756,49 @@ describe('Dioxus sandbox build cancellation (P3-4)', () => {
   });
 });
 
+describe('Dioxus sandbox per-entry bundles (P2-4)', () => {
+  const builder = () => vi.fn<NonNullable<DioxusSandboxBuildOptions['spawnFn']>>((_bin, _args, options) => {
+    const cwd = options.cwd as string;
+    const { child, process } = fakeChild();
+    const label = /"([^"]+)"/.exec(readFileSync(path.join(cwd, 'src', 'artifact.rs'), 'utf8'))?.[1] ?? 'none';
+    void writeBundle(cwd, label).then(() => child.emit('close', 0, null), (err: unknown) => child.emit('error', err));
+    return process;
+  });
+  const wasmOf = async (dir: string | undefined) => fs.readFile(path.join(dir!, 'wasm', 'app_bg.wasm'), 'utf8');
+
+  it('finds each entry’s own newest bundle and never another file’s', async () => {
+    const spawnFn = builder();
+    const build = (entry: string | undefined, label: string) => buildDioxusSandbox(runtimeDataDir, {
+      ...toolchain, spawnFn, projectId: 'p1', artifact: artifact(label), ...(entry ? { entry } : {}),
+    });
+    const a = await build('src/a.rs', 'a1');
+    await build('src/b.rs', 'b1');
+    expect(a.ok && a.bundleId).toBeTruthy();
+    const latestA = await getDioxusSandboxLatestBundle(runtimeDataDir, 'p1', { entry: 'src/a.rs' });
+    expect(latestA).toMatchObject({ entry: 'src/a.rs', bundleId: a.ok ? a.bundleId : '', builtAt: expect.any(String) });
+    expect(await wasmOf(latestA?.dir)).toBe('a1');
+    expect(await wasmOf((await getDioxusSandboxLatestBundle(runtimeDataDir, 'p1', { entry: 'src/b.rs' }))?.dir)).toBe('b1');
+    expect(await getDioxusSandboxLatestBundle(runtimeDataDir, 'p1', { entry: 'src/c.rs' })).toBeNull();
+    expect(await getDioxusSandboxLatestBundle(runtimeDataDir, 'p2', { entry: 'src/a.rs' })).toBeNull();
+    expect(await getDioxusSandboxLatestBundle(runtimeDataDir, 'p1')).toMatchObject({ entry: 'src/b.rs' });
+
+    // Rebuilding other entries keeps a.rs reachable beyond the latest+previous grace.
+    for (const label of ['c', 'd', 'e']) await build(`src/${label}.rs`, label);
+    await build('src/a.rs', 'a2');
+    await build(undefined, 'inline');
+    expect(await wasmOf((await getDioxusSandboxLatestBundle(runtimeDataDir, 'p1', { entry: 'src/a.rs' }))?.dir)).toBe('a2');
+    expect(await wasmOf((await getDioxusSandboxLatestBundle(runtimeDataDir, 'p1', { entry: 'src/b.rs' }))?.dir)).toBe('b1');
+    const latest = await getDioxusSandboxLatestBundle(runtimeDataDir, 'p1');
+    expect(latest?.entry).toBeUndefined();
+    expect(await wasmOf(latest?.dir)).toBe('inline');
+    // Superseded bundles of the same entry are pruned with their metadata.
+    const root = path.dirname(latest!.dir);
+    const bundles = (await fs.readdir(root)).filter((name) => /^bundle-[\da-f-]{36}$/.test(name));
+    expect(bundles).toHaveLength(6); // a2, b, c, d, e, inline
+    expect((await fs.readdir(root)).filter((name) => name.endsWith('.json'))).toHaveLength(6);
+  });
+});
+
 describe('Dioxus sandbox HTTP routes', () => {
   it('reads the authorized entry and serves only that project’s isolated snapshot', async () => {
     const projectsDir = path.join(runtimeDataDir, 'projects');
@@ -630,6 +867,24 @@ describe('Dioxus sandbox HTTP routes', () => {
       expect(await wasm.text()).toBe('p1');
       const css = await fetch(`${project}/preview/assets/od-sandbox.css`);
       expect(await css.text()).toBe(':root { color: teal; }');
+      const latest = async (query = '') => {
+        const response = await fetch(`${project}/latest${query}`);
+        return { status: response.status, body: await response.json() as Record<string, unknown> };
+      };
+      expect(await latest('?entry=Card.rs')).toEqual({ status: 200, body: {
+        available: true, bundleId: builtBody.bundleId, entry: 'Card.rs', previewUrl,
+      } });
+      expect(await latest('?entry=Other.rs')).toEqual({ status: 200, body: { available: false } });
+      for (const bad of ['../Card.rs', 'Card.txt', '/abs/Card.rs', 'a\\b.rs']) {
+        expect((await latest(`?entry=${encodeURIComponent(bad)}`)).status).toBe(400);
+      }
+      expect((await fetch(`${project}/latest?entry=Card.rs`, { headers: { 'x-deny': '1' } })).status).toBe(403);
+      // Inline source is not the entry file's preview, even when entry is also sent.
+      const inline = await post({ entry: 'Card.rs', sourceRs: artifact('inline body').sourceRs });
+      const inlineBody = (await inline.json()) as { bundleId: string };
+      expect((await latest()).body).toMatchObject({ available: true, bundleId: inlineBody.bundleId });
+      expect((await latest()).body.entry).toBeUndefined();
+      expect((await latest('?entry=Card.rs')).body).toMatchObject({ bundleId: builtBody.bundleId, entry: 'Card.rs' });
       expect((await fetch(`${project}/preview/wasm/app_bg.wasm`, { headers: { 'x-deny': '1' } })).status).toBe(403);
       expect((await fetch(`${project}/preview/%2e%2e%2fsecret.txt`)).status).toBe(400);
       expect((await fetch(`${base}${previewUrl.replace('/p1/', '/p2/')}`)).status).toBe(404);
@@ -741,7 +996,7 @@ describe('Dioxus sandbox HTTP hardening (P1-4, P2-4, P3-3, P3-4)', () => {
       expect(first.bundleId).not.toBe(second.bundleId);
       const current = await fetch(latest, { headers: remoteHeaders });
       expect(current.status).toBe(200);
-      expect(await current.json()).toEqual({ available: true, previewUrl: second.previewUrl, bundleId: second.bundleId });
+      expect(await current.json()).toEqual({ available: true, previewUrl: second.previewUrl, bundleId: second.bundleId, entry: 'Card.rs' });
       expect(authorizeProjectRequest).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), 'team1', { mode: 'read' });
       expect((await fetch(latest, { headers: { 'x-test-remote-peer': '1' } })).status).toBe(403);
       const nav = '?workspaceId=w1&workspaceMemberId=m1';

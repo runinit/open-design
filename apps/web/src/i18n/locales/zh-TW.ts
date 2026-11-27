@@ -4336,6 +4336,7 @@ export const zhTW: Dict = {
   "rustPreview.snapshotDisabled": "此背景服務尚未啟用快照擷取。請聯絡服務擁有者啟用。",
   "rustPreview.noMode": "未偵測到支援的 Rust 預覽模式。",
   "rustPreview.poweredOriginRequired": "互動式 WASM 預覽需要本機進階預覽來源。",
+  "rustPreview.notBuiltYet": "此檔案尚未建置預覽。請在託管此專案的電腦上透過 OpenDesign 建置。",
   "rustPreview.viewSource": "檢視原始碼",
   "settings.designSystemsRustUiReference": "rust-ui 登錄庫參照",
   "settings.designSystemsImportRustUi": "從 rust-ui 匯入",

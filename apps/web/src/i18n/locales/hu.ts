@@ -4123,6 +4123,7 @@ export const hu: Dict = {
   'rustPreview.snapshotDisabled': 'A pillanatkép készítése le van tiltva ebben a démonban. Kérd meg az üzemeltetőt, hogy engedélyezze.',
   'rustPreview.noMode': 'Nem található támogatott Rust-előnézeti mód.',
   'rustPreview.poweredOriginRequired': 'Az interaktív WASM-előnézethez helyi, speciális előnézeti eredet szükséges.',
+  'rustPreview.notBuiltYet': 'Ehhez a fájlhoz még nem készült előnézet. Készítsd el az OpenDesignban azon a számítógépen, amely ezt a projektet tárolja.',
   'rustPreview.viewSource': 'Forrás megtekintése',
   'settings.designSystemsRustUiReference': 'rust-ui-regiszterhivatkozás',
   'settings.designSystemsImportRustUi': 'Importálás a rust-ui-ból',

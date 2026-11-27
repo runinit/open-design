@@ -4123,6 +4123,7 @@ export const th: Dict = {
   'rustPreview.snapshotDisabled': 'ดีมอนนี้ปิดการบันทึกภาพไว้ โปรดขอให้เจ้าของดีมอนเปิดใช้งาน',
   'rustPreview.noMode': 'ไม่พบโหมดดูตัวอย่าง Rust ที่รองรับ',
   'rustPreview.poweredOriginRequired': 'การดูตัวอย่าง WASM แบบโต้ตอบต้องใช้ต้นทางสำหรับการดูตัวอย่างขั้นสูงในเครื่อง',
+  'rustPreview.notBuiltYet': 'ยังไม่มีการสร้างตัวอย่างสำหรับไฟล์นี้ สร้างได้จาก OpenDesign บนคอมพิวเตอร์ที่โฮสต์โปรเจกต์นี้',
   'rustPreview.viewSource': 'ดูซอร์สโค้ด',
   'settings.designSystemsRustUiReference': 'ข้อมูลอ้างอิงรีจิสทรี rust-ui',
   'settings.designSystemsImportRustUi': 'นำเข้าจาก rust-ui',

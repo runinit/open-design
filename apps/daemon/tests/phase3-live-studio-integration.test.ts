@@ -326,7 +326,7 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     expect(built.bundleId).toBeTruthy();
     expect(index).toBe(studio + '/dioxus-sandbox/preview/' + built.bundleId + '/index.html');
     expect(await expectJson<DioxusSandboxLatestResponse>(await call(latestPath))).toEqual({
-      available: true, bundleId: built.bundleId, previewUrl: index,
+      available: true, bundleId: built.bundleId, previewUrl: index, entry,
     });
     expect(await expectJson(await call(statusPath))).toMatchObject({ initialized: true, building: false, toolchains: { dx: true, cargo: true } });
     const cargo = path.join(sandboxDir, 'Cargo.toml');
@@ -339,6 +339,14 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     expect(await runCli(['dioxus-sandbox', 'build', studioId, '--source-file', sourceFile, '--css', cssFile, '--release']))
       .toMatchObject({ ok: true, bundleId: expect.any(String) });
     expect(toolSpawns.mock.lastCall?.[1]).toEqual(['build', '--platform', 'web', '--release']);
+    // P2-5: the CLI reads the same per-entry latest bundle as the web viewer.
+    expect(await runCli(['dioxus-sandbox', 'latest', studioId, '--entry', entry]))
+      .toEqual({ available: true, bundleId: built.bundleId, previewUrl: index, entry });
+    const cliLatest = await runCli(['dioxus-sandbox', 'latest', studioId]);
+    expect(cliLatest).toMatchObject({ available: true });
+    expect(cliLatest.bundleId).not.toBe(built.bundleId);
+    expect(cliLatest.entry).toBeUndefined();
+    expect(await runCli(['dioxus-sandbox', 'latest', studioId, '--entry', 'Missing.rs'])).toEqual({ available: false });
     expect(await readFile(path.join(sandboxDir, 'assets', 'main.css'), 'utf8')).toBe(css);
     expect((await stat(cargo)).mtimeMs).toBe(warmMtime);
     const sandboxHtml = await preview(index);

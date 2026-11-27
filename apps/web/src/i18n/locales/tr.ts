@@ -4123,6 +4123,7 @@ export const tr: Dict = {
   'rustPreview.snapshotDisabled': 'Bu daemon’da görüntü yakalama devre dışı. Daemon sahibinden etkinleştirmesini isteyin.',
   'rustPreview.noMode': 'Desteklenen bir Rust önizleme modu algılanmadı.',
   'rustPreview.poweredOriginRequired': 'Etkileşimli WASM önizlemeleri için yerel bir gelişmiş önizleme kaynağı gerekir.',
+  'rustPreview.notBuiltYet': 'Bu dosya için henüz bir önizleme oluşturulmadı. Bu projeyi barındıran bilgisayardaki OpenDesign üzerinden oluşturun.',
   'rustPreview.viewSource': 'Kaynak kodu göster',
   'settings.designSystemsRustUiReference': 'rust-ui kayıt referansı',
   'settings.designSystemsImportRustUi': 'rust-ui’dan içe aktar',

@@ -4134,6 +4134,7 @@ export const de: Dict = {
   'rustPreview.snapshotDisabled': 'Aufnahmen sind auf diesem Daemon deaktiviert. Bitte den Daemon-Betreiber um Freigabe bitten.',
   'rustPreview.noMode': 'Es wurde kein unterstützter Rust-Vorschaumodus erkannt.',
   'rustPreview.poweredOriginRequired': 'Interaktive WASM-Vorschauen benötigen einen lokalen Powered-Preview-Ursprung.',
+  'rustPreview.notBuiltYet': 'Für diese Datei wurde noch keine Vorschau erstellt. Erstelle sie in OpenDesign auf dem Computer, der dieses Projekt hostet.',
   'rustPreview.viewSource': 'Quelltext anzeigen',
   'settings.designSystemsRustUiReference': 'rust-ui-Registry-Referenz',
   'settings.designSystemsImportRustUi': 'Aus rust-ui importieren',

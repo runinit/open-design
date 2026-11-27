@@ -1240,7 +1240,7 @@ function printRootHelp() {
       Read and answer GenUI surfaces (form / choice / confirmation / oauth-prompt) headlessly.
 
   od dev-preview <status|start|stop> <projectId> [--json]
-  od dioxus-sandbox <status|build> [args]
+  od dioxus-sandbox <status|build|latest> [args]
   od rust-previews <detect|snapshots|capture> <projectId> [--json]
       Manage Rust UI previews through the daemon.
 
@@ -6760,6 +6760,7 @@ function runDevPreview(args: string[]) {
 function runDioxusSandbox(args: string[]) {
   return runRustPreviewCommand('dioxus-sandbox', args, {
     status: '', build: '<projectId> (--entry <path> | --source-file <path|->) [--css <path>] [--release]',
+    latest: '<projectId> [--entry <path>]',
   });
 }
 
@@ -6801,6 +6802,7 @@ async function runRustPreviewCommand(
   if (action === 'capture') {
     for (const flag of ['mode', 'target', 'output', 'label']) stringFlags.add(flag);
   }
+  if (action === 'latest') stringFlags.add('entry');
   let flags;
   try {
     flags = parseFlags(rest, { string: stringFlags, boolean: booleanFlags });
@@ -6848,8 +6850,9 @@ async function runRustPreviewCommand(
   }
   const base = (await projectDaemonUrl(flags)).replace(/\/$/, '');
   const workspaceHeaders = workspaceHeadersFromExplicitFlags(flags) ?? {};
+  const query = action === 'latest' && flags.entry ? `?${new URLSearchParams({ entry: flags.entry })}` : '';
   const route = sandboxStatus ? '/api/dioxus-sandbox/status'
-    : `/api/projects/${encodeURIComponent(ids[0]!)}/${command}/${action === 'capture' ? 'snapshots/capture' : action}`;
+    : `/api/projects/${encodeURIComponent(ids[0]!)}/${command}/${action === 'capture' ? 'snapshots/capture' : action}${query}`;
   try {
     const response = await fetch(base + route, body === undefined ? { headers: workspaceHeaders } : {
       method: 'POST', headers: { ...workspaceHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body),

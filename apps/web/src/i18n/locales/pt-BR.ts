@@ -4123,6 +4123,7 @@ export const ptBR: Dict = {
   'rustPreview.snapshotDisabled': 'A captura está desativada neste daemon. Peça ao proprietário que a ative.',
   'rustPreview.noMode': 'Nenhum modo de prévia do Rust compatível foi detectado.',
   'rustPreview.poweredOriginRequired': 'Prévias WASM interativas exigem uma origem local para prévias avançadas.',
+  'rustPreview.notBuiltYet': 'Ainda não foi gerada uma prévia para este arquivo. Gere-a no OpenDesign do computador que hospeda este projeto.',
   'rustPreview.viewSource': 'Ver código-fonte',
   'settings.designSystemsRustUiReference': 'Referência do registro rust-ui',
   'settings.designSystemsImportRustUi': 'Importar de rust-ui',

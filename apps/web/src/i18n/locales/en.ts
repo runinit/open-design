@@ -4148,6 +4148,7 @@ export const en: Dict = {
   'rustPreview.snapshotDisabled': 'Snapshot capture is disabled on this daemon. Ask the daemon owner to enable it.',
   'rustPreview.noMode': 'No supported Rust preview mode was detected.',
   'rustPreview.poweredOriginRequired': 'Interactive WASM previews require a local powered-preview origin.',
+  'rustPreview.notBuiltYet': 'No preview has been built for this file yet. Build it from OpenDesign on the computer that hosts this project.',
   'rustPreview.viewSource': 'View Source',
   'settings.designSystemsRustUiReference': 'rust-ui registry reference',
   'settings.designSystemsImportRustUi': 'Import from rust-ui',

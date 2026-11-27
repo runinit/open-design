@@ -4134,6 +4134,7 @@ export const esES: Dict = {
   'rustPreview.snapshotDisabled': 'La captura está desactivada en este demonio. Pide a su propietario que la active.',
   'rustPreview.noMode': 'No se ha detectado ningún modo de vista previa de Rust compatible.',
   'rustPreview.poweredOriginRequired': 'Las vistas previas interactivas de WASM requieren un origen local de vista previa avanzada.',
+  'rustPreview.notBuiltYet': 'Todavía no se ha generado una vista previa de este archivo. Genérala desde OpenDesign en el ordenador que aloja este proyecto.',
   'rustPreview.viewSource': 'Ver código fuente',
   'settings.designSystemsRustUiReference': 'Referencia del registro rust-ui',
   'settings.designSystemsImportRustUi': 'Importar desde rust-ui',

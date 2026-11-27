@@ -4123,6 +4123,7 @@ export const ja: Dict = {
   'rustPreview.snapshotDisabled': 'このデーモンでは撮影が無効です。デーモンの管理者に有効化を依頼してください。',
   'rustPreview.noMode': '対応している Rust プレビューモードが見つかりませんでした。',
   'rustPreview.poweredOriginRequired': '操作可能な WASM プレビューには、ローカルの拡張プレビュー用オリジンが必要です。',
+  'rustPreview.notBuiltYet': 'このファイルのプレビューはまだビルドされていません。このプロジェクトをホストしているコンピューターの OpenDesign でビルドしてください。',
   'rustPreview.viewSource': 'ソースを表示',
   'settings.designSystemsRustUiReference': 'rust-ui レジストリ参照',
   'settings.designSystemsImportRustUi': 'rust-ui からインポート',

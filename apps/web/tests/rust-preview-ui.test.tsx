@@ -191,7 +191,7 @@ it('only exposes Rust Preview for Rust projects and opens the returned TerminalV
 describe('Dioxus FileViewer', () => {
   it('checks latest first and renders a powered cached bundle when a build is forbidden', async () => {
     const fetch = mockFetch((path) => {
-      if (path.endsWith('/latest')) return json({ available: true, bundleId: 'bundle-1', previewUrl });
+      if (path.includes('/dioxus-sandbox/latest')) return json({ available: true, bundleId: 'bundle-1', entry: 'Card.rs', previewUrl });
       if (path.endsWith('/build')) return json({ error: { code: 'FORBIDDEN' } }, 403);
       if (path === '/api/preview/isolation') return json(isolation);
       return new Response('fn app() {}');
@@ -200,7 +200,7 @@ describe('Dioxus FileViewer', () => {
     const frame = await screen.findByTestId('dioxus-component-preview-frame');
     expect(frame.getAttribute('src')).toMatch(new RegExp(`^http://od-[a-f0-9]{32}\\.localhost:17456${previewUrl}$`));
     expect(fetch.mock.calls.filter(([path]) => path.includes('/dioxus-sandbox/')).map(([path]) => path))
-      .toEqual([`${root}/dioxus-sandbox/latest`, `${root}/dioxus-sandbox/build`]);
+      .toEqual([`${root}/dioxus-sandbox/latest?entry=Card.rs`, `${root}/dioxus-sandbox/build`]);
   });
 
   it('does not request a build on a remote origin even when the daemon has a cached bundle', async () => {
@@ -209,23 +209,54 @@ describe('Dioxus FileViewer', () => {
     dom.reconfigure({ url: 'https://studio.example.test/' });
     try {
       const fetch = mockFetch((path) => {
-        if (path.endsWith('/latest')) return json({ available: true, bundleId: 'bundle-1', previewUrl });
+        if (path.includes('/dioxus-sandbox/latest')) return json({ available: true, bundleId: 'bundle-1', entry: 'Card.rs', previewUrl });
         if (path === '/api/preview/isolation') return json(isolation);
         return new Response('fn app() {}');
       });
       render(<FileViewer projectId={projectId} projectKind="prototype" file={artifact} />);
       await screen.findByRole('button', { name: 'View Source' });
       expect(fetch.mock.calls.filter(([path]) => path.includes('/dioxus-sandbox/')).map(([path]) => path))
-        .toEqual([`${root}/dioxus-sandbox/latest`]);
+        .toEqual([`${root}/dioxus-sandbox/latest?entry=Card.rs`]);
       expect(screen.queryByTestId('dioxus-component-preview-frame')).toBeNull();
     } finally {
       dom.reconfigure({ url: localUrl });
     }
   });
 
+  it('never renders a bundle the daemon reports for a different entry', async () => {
+    const dom = (globalThis as typeof globalThis & { jsdom: { reconfigure(options: { url: string }): void } }).jsdom;
+    const localUrl = window.location.href;
+    dom.reconfigure({ url: 'https://studio.example.test/' });
+    try {
+      mockFetch((path) => {
+        if (path.includes('/dioxus-sandbox/latest')) return json({ available: true, bundleId: 'bundle-1', entry: 'Other.rs', previewUrl });
+        if (path === '/api/preview/isolation') return json(isolation);
+        return new Response('fn app() {}');
+      });
+      render(<FileViewer projectId={projectId} projectKind="prototype" file={artifact} />);
+      expect(await screen.findByText(/No preview has been built for this file yet/)).toBeTruthy();
+      expect(screen.queryByText('Interactive WASM previews require a local powered-preview origin.')).toBeNull();
+      expect(screen.queryByTestId('dioxus-component-preview-frame')).toBeNull();
+    } finally {
+      dom.reconfigure({ url: localUrl });
+    }
+  });
+
+  it('tells a client that cannot build that no preview exists yet, in its language', async () => {
+    mockFetch((path) => {
+      if (path.includes('/dioxus-sandbox/latest')) return json({ available: false });
+      if (path.endsWith('/build')) return json({ error: { code: 'FORBIDDEN', message: 'forbidden' } }, 403);
+      if (path === '/api/preview/isolation') return json(isolation);
+      return new Response('fn app() {}');
+    });
+    render(<I18nProvider initial="de"><FileViewer projectId={projectId} projectKind="prototype" file={artifact} /></I18nProvider>);
+    expect(await screen.findByText(/Für diese Datei wurde noch keine Vorschau erstellt/)).toBeTruthy();
+    expect(screen.queryByTestId('dioxus-component-preview-frame')).toBeNull();
+  });
+
   it('shows a localized source action instead of mounting an inert iframe without a powered origin', async () => {
     mockFetch((path) => {
-      if (path.endsWith('/latest')) return json({ available: false });
+      if (path.includes('/dioxus-sandbox/latest')) return json({ available: false });
       if (path.endsWith('/build')) return json({ ok: true, previewUrl });
       if (path === '/api/preview/isolation') return json({ supported: false });
       return new Response('fn app() {}');
