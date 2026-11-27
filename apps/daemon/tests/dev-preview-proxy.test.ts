@@ -1,8 +1,8 @@
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createServer, request, type Server } from 'node:http';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, request, type OutgoingHttpHeaders, type Server } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,8 +10,10 @@ import { PassThrough } from 'node:stream';
 import { runInNewContext } from 'node:vm';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { requestWithWorkspaceNavigationScope } from '../src/collab/workspace-resource-mutation.js';
 import {
-  buildTemplateSpawnSpec, createDevPreviewProxyService, detectDevPreviewTemplate, rewriteProxiedDevPreviewHtml,
+  buildTemplateSpawnSpec, createDevPreviewProxyService, detectDevPreviewTemplate, proxyHttpRequest,
+  reapLeftoverDevPreviewProcesses, rewriteProxiedDevPreviewHtml,
 } from '../src/dev-preview-proxy.js';
 import { projectPoweredPreviewHostname } from '../src/http/powered-preview-origin.js';
 import { createDevPreviewUpgradeHandler, registerDevPreviewRoutes } from '../src/routes/dev-preview.js';
@@ -26,6 +28,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   await rm(projectDir, { recursive: true, force: true });
 });
 
@@ -61,11 +64,11 @@ describe('dev preview template detection', () => {
   });
 
   it('builds only controlled loopback templates', () => {
-    expect(buildTemplateSpawnSpec('dx', 1234)).toEqual({
-      bin: 'dx', args: ['serve', '--platform', 'web', '--addr', '127.0.0.1', '--port', '1234'],
+    expect(buildTemplateSpawnSpec('dx', 1234, undefined, base)).toEqual({
+      bin: 'dx', args: ['serve', '--platform', 'web', '--addr', '127.0.0.1', '--port', '1234', '--base-path', base.slice(1, -1)],
     });
-    expect(buildTemplateSpawnSpec('trunk', 1234)).toEqual({
-      bin: 'trunk', args: ['serve', '--address', '127.0.0.1', '--port', '1234'],
+    expect(buildTemplateSpawnSpec('trunk', 1234, undefined, base)).toEqual({
+      bin: 'trunk', args: ['serve', '--address', '127.0.0.1', '--port', '1234', '--public-url', base],
     });
     expect(buildTemplateSpawnSpec('leptos', 1234, 1235)).toEqual({
       bin: 'cargo', args: ['leptos', 'watch'], env: { LEPTOS_SITE_ADDR: '127.0.0.1:1234', LEPTOS_RELOAD_PORT: '1235' },
@@ -76,23 +79,28 @@ describe('dev preview template detection', () => {
 });
 
 describe('live preview HTML rewriting', () => {
-  it('rebases generated roots and preserves external/data/API URLs and non-code markup', () => {
+  it('rebases generated roots and app APIs without changing external, data, or daemon project URLs', () => {
     const html = [
       '<!doctype html><html><head><!-- <script src="/assets/comment.js"></script> -->',
       '<link href="/assets/site.css"><link href=/pkg/p.wasm><script src=\'/bundle.js\'></script>',
+      '<base href="/"><style>body{background:url(/assets/bg.png)}</style>',
       '<script type="module">const tag = "</head>"; const ws = "/_dioxus"; boot(\'/wasm/p.wasm\');',
       '// "/assets/comment.js"',
-      'fetch("/api/control"); import "https://remote.test/asset.js"; </script>',
+      'fetch("/api/save"); fetch("/api/projects/p1"); import "https://remote.test/asset.js"; </script>',
       '<script type="application/json">{"src":"/assets/data.js"}</script>',
       '</head><body><img src="data:image/png;base64,y"><img src="//external.test/p.png">',
+      '<form action="/api/write"><img srcset="/one.webp 1x, data:image/png;base64,y 2x, /three.webp 3x"',
+      " style=\"background:url('/assets/page.png')\"></form>",
       '<img src="' + base + 'assets/current.png"><img src="relative.png"></body></html>',
     ].join('\n');
     const bridge = '<script>window.testBridge = true;</script>';
     const output = rewriteProxiedDevPreviewHtml(html, base, { injectBridgeScript: bridge });
-    for (const rel of ['assets/site.css', 'pkg/p.wasm', 'bundle.js', '_dioxus', 'wasm/p.wasm', 'assets/current.png']) {
+    for (const rel of ['assets/site.css', 'pkg/p.wasm', 'bundle.js', '_dioxus', 'wasm/p.wasm', 'assets/current.png',
+      'api/save', 'api/write', 'one.webp', 'three.webp', 'assets/bg.png', 'assets/page.png']) {
       expect(output.split(base + rel)).toHaveLength(2);
     }
-    for (const kept of ['/assets/comment.js', 'fetch("/api/control")', 'https://remote.test/asset.js',
+    expect(output).toContain('<base href="' + base + '">');
+    for (const kept of ['/assets/comment.js', 'fetch("/api/projects/p1")', 'https://remote.test/asset.js',
       '/assets/data.js', 'data:image/png;base64,y', '//external.test/p.png', 'src="relative.png"']) {
       expect(output).toContain(kept);
     }
@@ -117,11 +125,12 @@ describe('dev preview process lifecycle', () => {
     try {
       const options = { projectId, projectDir, template: 'dx' as const };
       const [first, second] = await Promise.all([service.start(options), service.start(options)]);
-      expect(first?.upstreamPort).toBe(second?.upstreamPort);
+      expect(first.startedAt).toBe(second.startedAt);
+      expect(first).not.toHaveProperty('upstreamPort');
       expect(spawnFn).toHaveBeenCalledExactlyOnceWith('dx',
-        ['serve', '--platform', 'web', '--addr', '127.0.0.1', '--port', '6301'],
+        ['serve', '--platform', 'web', '--addr', '127.0.0.1', '--port', '6301', '--base-path', base.slice(1, -1)],
         expect.objectContaining({ cwd: projectDir, shell: false, stdio: ['ignore', 'pipe', 'pipe'] }));
-      expect(await service.start({ ...options, template: 'trunk' })).toMatchObject({ template: 'trunk', upstreamPort: 6302 });
+      expect(await service.start({ ...options, template: 'trunk' })).toMatchObject({ template: 'trunk' });
       expect(children[0]!.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
       await expect(service.start({ ...options, template: 'sh -c cargo' as 'dx' })).rejects.toThrow('unsupported');
       expect(spawnFn).toHaveBeenCalledTimes(2);
@@ -181,6 +190,32 @@ describe('dev preview process lifecycle', () => {
     await service.shutdownActive();
   });
 
+  it('re-arms the idle countdown only after the last tunnel closes', async () => {
+    vi.useFakeTimers();
+    const child = new MockChild();
+    const service = createDevPreviewProxyService({
+      spawnFn: () => child.asChild(), allocatePortFn: async () => 6301, readinessCheckFn: async () => {},
+    });
+    try {
+      await service.start({ projectId, projectDir, template: 'dx', idleTimeoutMs: 30_000 });
+      await vi.advanceTimersByTimeAsync(0);
+      const target = service.getRunningSession(projectId)!;
+      const first = target.openWebSocket();
+      const second = target.openWebSocket();
+      first();
+      first();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(child.kill).not.toHaveBeenCalled();
+      second();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(child.kill).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+    } finally {
+      await service.shutdownActive();
+    }
+  });
+
   it('keeps an unexpected child exit diagnostic and never marks that session ready', async () => {
     const child = new MockChild();
     let markReady!: () => void;
@@ -198,18 +233,119 @@ describe('dev preview process lifecycle', () => {
     await service.shutdownActive();
   });
 
-  it('reserves a distinct reload port for Leptos', async () => {
+  it('keeps a slow cold start alive while the compiler is making progress', async () => {
+    vi.useFakeTimers();
     const child = new MockChild();
-    const spawnFn = vi.fn(() => child.asChild());
+    let markReady!: () => void;
+    const service = createDevPreviewProxyService({
+      spawnFn: () => child.asChild(), allocatePortFn: async () => 6301, readinessTimeoutMs: 100,
+      readinessCheckFn: () => new Promise<void>((resolve) => { markReady = resolve; }),
+    });
+    try {
+      expect(await service.start({ projectId, projectDir, template: 'trunk' })).toMatchObject({ status: 'starting' });
+      await vi.advanceTimersByTimeAsync(90);
+      child.stdout.write('Compiling dependencies\n');
+      await vi.advanceTimersByTimeAsync(90);
+      child.stderr.write('Linking Wasm\r');
+      await vi.advanceTimersByTimeAsync(90);
+      expect(child.kill).not.toHaveBeenCalled();
+      markReady();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(service.getRunningSession(projectId)).not.toBeNull();
+    } finally {
+      await service.shutdownActive();
+    }
+  });
+
+  it('enforces the hard readiness cap even with continuous compiler output', async () => {
+    vi.useFakeTimers();
+    const child = new MockChild();
+    const service = createDevPreviewProxyService({
+      spawnFn: () => child.asChild(), allocatePortFn: vi.fn().mockResolvedValueOnce(6301).mockResolvedValueOnce(6302),
+      readinessCheckFn: () => new Promise(() => {}),
+    });
+    try {
+      await service.start({ projectId, projectDir, template: 'leptos' });
+      for (let minute = 1; minute < 20; minute++) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        child.stdout.write('Compiling dependency ' + minute + '\n');
+      }
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(child.kill).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+    } finally {
+      await service.shutdownActive();
+    }
+  });
+
+  it('reserves a distinct reload port for Leptos', async () => {
+    for (const key of ['OD_API_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'LEPTOS_SITE_PKG_DIR', 'RUSTC_WRAPPER']) {
+      vi.stubEnv(key, 'daemon-only');
+    }
+    vi.stubEnv('CARGO_HOME', '/test-cargo-home');
+    const child = new MockChild();
+    const spawnFn = vi.fn((_bin: string, _args: string[], _options: SpawnOptions) => child.asChild());
     const allocatePortFn = vi.fn().mockResolvedValueOnce(6301).mockResolvedValueOnce(6301).mockResolvedValueOnce(6302);
     const service = createDevPreviewProxyService({ spawnFn, allocatePortFn, readinessCheckFn: async () => {} });
     try {
       await service.start({ projectId, projectDir, template: 'leptos' });
       expect(spawnFn).toHaveBeenCalledExactlyOnceWith('cargo', ['leptos', 'watch'], expect.objectContaining({
-        env: expect.objectContaining({ LEPTOS_SITE_ADDR: '127.0.0.1:6301', LEPTOS_RELOAD_PORT: '6302' }),
+        env: expect.objectContaining({ CARGO_HOME: '/test-cargo-home',
+          LEPTOS_SITE_ADDR: '127.0.0.1:6301', LEPTOS_RELOAD_PORT: '6302' }),
       }));
-      expect(await service.status(projectId, projectDir)).toMatchObject({ session: { status: 'running' } });
+      expect(Object.values(spawnFn.mock.lastCall![2].env!)).not.toContain('daemon-only');
+      child.stdout.write('Listening on 127.0.0.1:6301; reloading on 6302\n');
+      const state = await service.status(projectId, projectDir);
+      expect(state).toMatchObject({ session: { status: 'running' } });
+      expect(state.session).not.toHaveProperty('upstreamPort');
+      expect(state.session?.recentLogs.at(-1)).toBe('Listening on 127.0.0.1:[preview port]; reloading on [preview port]');
       expect(service.getRunningSession(projectId)).toMatchObject({ upstreamPort: 6301, reloadPort: 6302 });
+    } finally {
+      await service.shutdownActive();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('persists PID/PGID, removes clean stops, and reaps only verified orphan groups', async () => {
+    const children: ChildProcess[] = [];
+    const service = createDevPreviewProxyService({
+      spawnFn: (_bin, _args, options) => {
+        const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], options);
+        children.push(child);
+        return child;
+      },
+      allocatePortFn: async () => 6301, readinessCheckFn: async () => {}, runtimeDataDir: projectDir,
+    });
+    const dir = path.join(projectDir, 'run', 'dev-preview');
+    const start = () => service.start({ projectId, projectDir, template: 'trunk' });
+    try {
+      await start();
+      const [name] = await readdir(dir);
+      const record = JSON.parse(await readFile(path.join(dir, name!), 'utf8'));
+      expect(record).toMatchObject({ pid: children[0]!.pid, pgid: children[0]!.pid, ownerPid: process.pid,
+        startedAtMs: expect.any(Number) });
+      await reapLeftoverDevPreviewProcesses(projectDir);
+      expect(children[0]!.signalCode).toBeNull();
+      expect(await readdir(dir)).toEqual([name]);
+      await service.stop(projectId);
+      expect(await readdir(dir)).toEqual([]);
+
+      await start();
+      const [next] = await readdir(dir);
+      const file = path.join(dir, next!);
+      const active = JSON.parse(await readFile(file, 'utf8'));
+      const owner = spawn(process.execPath, ['-e', '']);
+      await once(owner, 'exit');
+      const orphan = { ...active, ownerPid: owner.pid };
+      await writeFile(file, JSON.stringify({ ...orphan, startedAtMs: orphan.startedAtMs - 5000 }));
+      await reapLeftoverDevPreviewProcesses(projectDir);
+      expect(await readdir(dir)).toEqual([]);
+      expect(children[1]!.signalCode).toBeNull();
+      const exited = once(children[1]!, 'exit');
+      await writeFile(file, JSON.stringify(orphan));
+      await reapLeftoverDevPreviewProcesses(projectDir);
+      expect(await exited).toEqual([null, 'SIGTERM']);
+      expect(await readdir(dir)).toEqual([]);
     } finally {
       await service.shutdownActive();
     }
@@ -229,27 +365,28 @@ function close(server: Server): Promise<void> {
   return new Promise((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
 }
 
-function readHttp(port: number, host: string, method: string, url: string, json?: unknown) {
+function readHttp(port: number, host: string, method: string, url: string, input?: unknown, headers?: OutgoingHttpHeaders) {
   return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
     const req = request({ hostname: '127.0.0.1', port, method, path: url, agent: false,
       headers: { host, authorization: 'Bearer daemon-only', cookie: 'daemon-only=value',
-        ...(json === undefined ? {} : { 'content-type': 'application/json' }) } }, (res) => {
+        ...(input === undefined ? {} : { 'content-type': Buffer.isBuffer(input) ? 'application/octet-stream' : 'application/json' }),
+        ...headers } }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('error', reject);
       res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks) }));
     });
     req.on('error', reject);
-    req.end(json === undefined ? undefined : JSON.stringify(json));
+    req.end(input === undefined || Buffer.isBuffer(input) ? input : JSON.stringify(input));
   });
 }
 
-function upgradeHttp(socket: Socket, host: string, url: string, origin: string, head?: Buffer) {
+function upgradeHttp(socket: Socket, host: string, url: string, origin: string, head?: Buffer, cookie = 'daemon-only=value') {
   const key = randomBytes(16).toString('base64');
   const req = Buffer.from([
     'GET ' + url + ' HTTP/1.1', 'Host: ' + host, 'Origin: ' + origin, 'Connection: Upgrade',
     'Upgrade: websocket', 'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: ' + key,
-    'Cookie: daemon-only=value', 'Authorization: Bearer daemon-only', '', '',
+    'Cookie: ' + cookie, 'Authorization: Bearer daemon-only', '', '',
   ].join('\r\n'));
   socket.write(head ? Buffer.concat([req, head]) : req);
   return createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
@@ -275,24 +412,70 @@ function readSocket(socket: Socket, finished: (data: Buffer) => boolean) {
 }
 
 describe('live dev preview HTTP and upgrade routes', () => {
+  it('keeps Leptos server functions and their request bodies under the preview app path', async () => {
+    const upstream = createServer(async (req, res) => {
+      if (req.url === '/api/save' && req.method === 'POST') {
+        res.setHeader('Content-Type', 'text/plain');
+        req.pipe(res);
+      } else if (req.url === '/') {
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<!doctype html><head></head>');
+      } else res.writeHead(404).end();
+    });
+    const port = await listen(upstream);
+    const downstream = createServer((req, res) => proxyHttpRequest({
+      template: 'leptos', upstreamPort: port, proxyBasePath: base, signal: new AbortController().signal,
+      touch() {}, openWebSocket: () => () => {},
+    }, '/' + req.url!.slice(base.length), req, res));
+    try {
+      const daemonPort = await listen(downstream);
+      const host = '127.0.0.1:' + daemonPort;
+      const html = (await readHttp(daemonPort, host, 'GET', base)).body.toString();
+      const script = /<script data-od-dev-preview-hmr>([\s\S]+?)<\/script>/.exec(html)?.[1];
+      const location = new URL('http://' + host + base);
+      const send = vi.fn(async (input: Request | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        const result = await readHttp(daemonPort, host, req.method, url.pathname, Buffer.from(await req.arrayBuffer()));
+        return new Response(result.body.toString(), { status: result.status });
+      });
+      const window = { WebSocket: class {}, fetch: send };
+      runInNewContext(script!, { window, URL, Request, location });
+      const input = new Request(new URL('/api/save', location), { method: 'POST', body: 'hello' });
+      expect(await (await window.fetch(input)).text()).toBe('hello');
+      const request = send.mock.calls[0]![0] as Request;
+      expect(new URL(request.url).pathname).toBe(base + 'api/save');
+    } finally {
+      await Promise.all([close(downstream), close(upstream)]);
+    }
+  });
+
   it('forwards isolated HTML, binary WASM and live WebSocket frames to the session loopback port', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
     const upstreamRequests: Array<{ url: string | undefined; host: string | undefined; auth: string | undefined; cookie: string | undefined }> = [];
     const upstreamSockets = new Set<import('node:stream').Duplex>();
-    const upstream = createServer((req, res) => {
-      if (req.url === '/bad-redirect') return res.writeHead(307, { Location: 'http://external.test/' }).end();
-      if (req.url === '/good-redirect') return res.writeHead(307, { Location: '/wasm/app.wasm' }).end();
-      if (req.url === '/oversized') {
+    const upstream = createServer(async (req, res) => {
+      if (!req.url?.startsWith(base)) return res.writeHead(404).end();
+      const local = req.url.slice(base.length);
+      if (local === 'bad-redirect') return res.writeHead(307, { Location: 'http://external.test/' }).end();
+      if (local === 'good-redirect') return res.writeHead(307, { Location: base + 'wasm/app.wasm' }).end();
+      if (local === 'oversized') {
         res.writeHead(200, { 'Content-Type': 'text/html' });
         res.write(Buffer.alloc(4 * 1024 * 1024));
         return res.end('x');
       }
-      if (req.url?.startsWith('/wasm/app.wasm')) return res.writeHead(200, { 'Content-Type': 'text/plain' }).end(wasm);
       const { host, authorization: auth, cookie } = req.headers;
       upstreamRequests.push({ url: req.url, host, auth, cookie });
+      if (local === 'api/save' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        return res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(Buffer.concat(chunks));
+      }
+      if (local.startsWith('wasm/app.wasm')) return res.writeHead(200, { 'Content-Type': 'text/plain' }).end(wasm);
+      const html = '<!doctype html><head><script src="/wasm/app.js"></script></head><body>live</body>';
       return res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy': "script-src 'none'",
-        'Set-Cookie': 'upstream=leak', 'Access-Control-Allow-Origin': '*' }).end(
-        '<!doctype html><head><script src="/wasm/app.js"></script></head><body>live</body>');
+        'Set-Cookie': 'upstream=leak', 'Access-Control-Allow-Origin': '*', 'Content-Length': Buffer.byteLength(html) }).end(html);
     });
     upstream.on('upgrade', (req, socket, head) => {
       upstreamSockets.add(socket);
@@ -317,15 +500,27 @@ describe('live dev preview HTTP and upgrade routes', () => {
     });
     const upstreamPort = await listen(upstream);
     const child = new MockChild();
-    const service = createDevPreviewProxyService({ spawnFn: () => child.asChild(), allocatePortFn: async () => upstreamPort });
+    const service = createDevPreviewProxyService({ spawnFn: () => child.asChild(), allocatePortFn: async () => upstreamPort,
+      readinessCheckFn: async () => {} });
     const app = express();
+    app.use((req, _res, next) => {
+      if (req.get('x-test-remote-peer')) Object.defineProperty(req.socket, 'remoteAddress', { value: '192.0.2.5' });
+      next();
+    });
     app.use(express.json());
     let daemonPort = 0;
     let denyReads = false;
     let denyDaemonAccess = false;
+    let teamReads = false;
     const authorizeProjectRequest = vi.fn(async (req, res, _projectId, options) => {
       if (denyReads && options.mode === 'read') { res.status(403).json({ error: 'denied' }); return false; }
-      if (req.get('x-od-workspace-id')) return false;
+      if (teamReads && options.mode === 'read') {
+        const scoped = requestWithWorkspaceNavigationScope(req);
+        if (scoped === 'conflict' || scoped.get('x-od-workspace-id') !== 'w' || scoped.get('x-od-workspace-member-id') !== 'm') {
+          res.status(403).json({ error: 'team scope required' });
+          return false;
+        }
+      }
       return true;
     });
     const deps = {
@@ -337,13 +532,17 @@ describe('live dev preview HTTP and upgrade routes', () => {
       ? rewriteProxiedDevPreviewHtml(html, base, { injectBridgeScript: '<script data-bridge></script>' }) : html });
     const downstream = createServer(app);
     downstream.on('upgrade', createDevPreviewUpgradeHandler(deps));
+    downstream.on('upgrade', (req, socket) => {
+      if (req.url === '/another-websocket') socket.end('HTTP/1.1 418 Other Handler\r\nContent-Length: 0\r\n\r\n');
+    });
     const sockets = new Set<Socket>();
     try {
       daemonPort = await listen(downstream);
       const normalHost = '127.0.0.1:' + daemonPort;
       const host = projectPoweredPreviewHostname(projectId) + ':' + daemonPort;
       const origin = 'http://' + host;
-      const http = (method: string, url: string, body?: unknown) => readHttp(daemonPort, host, method, url, body);
+      const http = (method: string, url: string, body?: unknown, headers?: OutgoingHttpHeaders) =>
+        readHttp(daemonPort, host, method, url, body, headers);
       const control = (method: string, url: string, body?: unknown) => readHttp(daemonPort, normalHost, method, url, body);
       const wsClient = () => {
         const socket = connect(daemonPort, '127.0.0.1');
@@ -354,9 +553,18 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect((await http('GET', base)).status).toBe(409);
       expect((await http('POST', api + '/start', { template: 'dx' })).status).toBe(403);
       expect((await http('POST', api + '/stop')).status).toBe(403);
+      expect((await readHttp(daemonPort, 'remote.example:' + daemonPort, 'POST', api + '/start', { template: 'dx' })).status).toBe(403);
+      expect((await readHttp(daemonPort, normalHost, 'POST', api + '/start', { template: 'dx' },
+        { origin: 'https://remote.example' })).status).toBe(403);
+      expect((await readHttp(daemonPort, normalHost, 'POST', api + '/start', { template: 'dx' },
+        { 'x-test-remote-peer': '1' })).status).toBe(403);
+      expect(authorizeProjectRequest).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), projectId,
+        { mode: 'write', capability: 'writeFiles' });
       expect((await control('POST', api + '/start', { template: 'arbitrary' })).status).toBe(400);
       expect((await control('POST', api + '/start', { command: 'sh' })).status).toBe(400);
-      expect((await control('POST', api + '/start', { template: 'dx' })).status).toBe(200);
+      const started = await control('POST', api + '/start', { template: 'dx', idleTimeoutMs: 30_000 });
+      expect(started.status).toBe(200);
+      expect(JSON.parse(started.body.toString()).session).not.toHaveProperty('upstreamPort');
       expect(authorizeProjectRequest).toHaveBeenCalledWith(expect.anything(), expect.anything(), projectId, { mode: 'write', capability: 'writeFiles' });
       await vi.waitFor(() => expect(service.getRunningSession(projectId)).not.toBeNull());
       const status = await control('GET', api + '/status');
@@ -364,24 +572,38 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect(JSON.parse(status.body.toString())).toMatchObject({ active: true, detectedTemplate: null,
         session: { projectId, template: 'dx', status: 'running', proxyBasePath: base },
       });
+      expect(JSON.parse(status.body.toString()).session).not.toHaveProperty('upstreamPort');
       expect((await control('GET', base)).status).toBe(403);
       expect((await control('HEAD', base + 'wasm/app.wasm')).headers['content-type']).toBe('application/wasm');
+      const htmlHead = await control('HEAD', base);
+      expect(htmlHead.status).toBe(200);
+      expect(htmlHead.headers['content-length']).toBeUndefined();
+      expect(htmlHead.body).toHaveLength(0);
       expect((await http('HEAD', base)).status).toBe(403);
       const redirect = await http('GET', base.slice(0, -1) + '?odPreviewBridge=1');
       expect(redirect).toMatchObject({ status: 307, headers: { location: base + '?odPreviewBridge=1' } });
+      teamReads = true;
+      const unauthorized = await http('GET', base + '?workspaceId=w&workspaceMemberId=unknown');
+      expect(unauthorized.status).toBe(403);
+      expect(unauthorized.headers['set-cookie']).toBeUndefined();
       const html = await http('GET', base + '?odPreviewBridge=1&workspaceId=w&workspaceMemberId=m&app=hello%20you');
       expect(html).toMatchObject({ status: 200, headers: {
         'content-type': 'text/html; charset=utf-8', 'document-isolation-policy': 'isolate-and-credentialless',
         'cross-origin-resource-policy': 'cross-origin', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
       } });
       expect(html.headers['content-security-policy']).toBeUndefined();
-      expect(html.headers['set-cookie']).toBeUndefined();
+      expect(html.headers['set-cookie']).toEqual([expect.stringMatching(
+        /^odDevPreviewScope=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Lax; Max-Age=300; Path=/,
+      )]);
+      expect(html.headers['set-cookie']![0]).toMatch(new RegExp('Path=' + base + '$'));
+      const cookie = html.headers['set-cookie']![0]!.split(';', 1)[0]!;
       expect(html.headers['access-control-allow-origin']).toBeUndefined();
       expect(html.body.toString()).toContain('<script data-bridge></script></head>');
       expect(html.body.toString()).toContain('src="' + base + 'wasm/app.js"');
       expect(html.body.toString().indexOf('data-od-dev-preview-hmr')).toBeLessThan(html.body.toString().indexOf('src="'));
       const hmrScript = /<script data-od-dev-preview-hmr>([\s\S]+?)<\/script>/.exec(html.body.toString())?.[1];
       expect(hmrScript).toBeTruthy();
+      expect(hmrScript).not.toContain(String(upstreamPort));
       const window = { WebSocket: class { constructor(readonly url: string) {} } };
       runInNewContext(hmrScript!, { window, URL, URLSearchParams,
         location: new URL(origin + base + '?workspaceId=w&workspaceMemberId=m') });
@@ -390,15 +612,36 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect(new window.WebSocket('ws://127.0.0.1:' + upstreamPort + '/.well-known/trunk/ws').url)
         .toBe('ws://' + host + base + '.well-known/trunk/ws?workspaceId=w&workspaceMemberId=m');
       expect(new window.WebSocket('wss://external.test/_dioxus').url).toBe('wss://external.test/_dioxus');
-      expect(upstreamRequests.at(-1)).toEqual({ url: '/?app=hello%20you', host: '127.0.0.1:' + upstreamPort, auth: undefined, cookie: undefined });
-      const asset = await http('GET', base + 'wasm/app.wasm?v=1');
+      expect(upstreamRequests.at(-1)).toEqual({ url: base + '?app=hello%20you', host: '127.0.0.1:' + upstreamPort,
+        auth: undefined, cookie: undefined });
+      expect((await http('GET', base + 'wasm/app.wasm')).status).toBe(403);
+      expect((await http('GET', base + 'wasm/app.wasm', undefined, { cookie: cookie + 'invalid' })).status).toBe(403);
+      expect((await http('GET', base + 'wasm/app.wasm?workspaceId=w', undefined, { cookie })).status).toBe(403);
+      const asset = await http('GET', base + 'wasm/app.wasm?v=1', undefined, { cookie });
       expect(asset.headers['content-type']).toBe('application/wasm');
       expect(asset.body).toEqual(wasm);
+      expect(asset.headers['set-cookie']).toBeUndefined();
+      expect(upstreamRequests.at(-1)?.cookie).toBeUndefined();
+      const postHeaders = { origin, cookie, 'sec-fetch-site': 'same-origin' };
+      const raw = Buffer.from([0, 255, 42]);
+      expect(await http('POST', base + 'api/save', raw, postHeaders)).toMatchObject({ status: 200, body: raw });
+      const json = { message: 'élé' };
+      expect(await http('POST', base + 'api/save', json, postHeaders)).toMatchObject({
+        status: 200, body: Buffer.from(JSON.stringify(json)),
+      });
+      expect((await control('POST', base + 'api/save', raw)).status).toBe(403);
+      expect((await http('POST', base + 'api/save', raw, { ...postHeaders, origin: 'https://foreign.example' })).status).toBe(403);
+      teamReads = false;
       expect((await http('GET', base + '?name=app.wasm')).headers['content-type']).toBe('text/html; charset=utf-8');
       expect((await http('GET', base + 'bad-redirect')).status).toBe(502);
       expect((await http('GET', base + 'good-redirect')).headers.location).toBe(base + 'wasm/app.wasm');
       expect((await http('GET', base + 'oversized')).status).toBe(502);
       expect((await http('GET', base + '/bad-path')).status).toBe(400);
+
+      const unrelated = wsClient();
+      const unrelatedHandshake = readHandshake(unrelated);
+      upgradeHttp(unrelated, host, '/another-websocket', origin);
+      expect((await unrelatedHandshake).toString()).toContain('HTTP/1.1 418 Other Handler');
 
       const foreign = wsClient();
       const foreignHandshake = readHandshake(foreign);
@@ -421,13 +664,14 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect((await unauthenticatedHandshake).toString()).toContain('HTTP/1.1 403');
       denyDaemonAccess = false;
 
+      teamReads = true;
       const client = wsClient();
       const echoed = readSocket(client, (data) => {
         const separator = data.indexOf('\r\n\r\n');
         return separator >= 0 && data.length >= separator + 7;
       });
-      const accept = upgradeHttp(client, host, base + '_dioxus?build_id=123&workspaceId=w&workspaceMemberId=m', origin,
-        Buffer.from([0x81, 0x81, 1, 2, 3, 4, 0x78 ^ 1]));
+      const accept = upgradeHttp(client, host, base + '_dioxus?build_id=123', origin,
+        Buffer.from([0x81, 0x81, 1, 2, 3, 4, 0x78 ^ 1]), cookie);
       const bytes = await echoed;
       const headerEnd = bytes.indexOf('\r\n\r\n');
       const response = bytes.toString('utf8', 0, headerEnd).toLowerCase();
@@ -436,8 +680,10 @@ describe('live dev preview HTTP and upgrade routes', () => {
       expect(response).not.toContain('set-cookie:');
       expect(bytes.subarray(headerEnd + 4)).toEqual(Buffer.from([0x81, 1, 0x78]));
       expect(upstreamRequests.at(-1)).toEqual({ url: '/_dioxus?build_id=123', host: '127.0.0.1:' + upstreamPort, auth: undefined, cookie: undefined });
-      expect(authorizeProjectRequest).toHaveBeenLastCalledWith(expect.objectContaining({ query: { workspaceId: 'w', workspaceMemberId: 'm' } }),
-        expect.anything(), projectId, { mode: 'read', allowNavigationQuery: true });
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(child.kill).not.toHaveBeenCalled(); // Silent socket is still healthy.
+      expect((await http('GET', base + 'wasm/app.wasm', undefined, { cookie })).status).toBe(403); // Expired cookie.
+      teamReads = false;
       const closed = once(client, 'close');
       expect((await control('POST', api + '/stop')).status).toBe(200);
       await closed;

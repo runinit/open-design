@@ -62,7 +62,8 @@ describe('project powered preview origins', () => {
     { method: 'POST', path: '/api/projects/project-a/dev-preview/start' },
     { method: 'POST', path: '/api/projects/project-a/dev-preview/stop' },
     { method: 'HEAD', path: '/api/projects/project-a/dev-preview/app/' },
-    { method: 'POST', path: '/api/projects/project-a/dev-preview/app/' },
+    { method: 'PUT', path: '/api/projects/project-a/dev-preview/app/' },
+    { method: 'POST', path: '/api/projects/project-b/dev-preview/app/' },
     { method: 'GET', path: '/api/projects/project-b/dioxus-sandbox/preview/index.html' },
     { method: 'HEAD', path: '/api/projects/project-a/dioxus-sandbox/preview/index.html' },
     { method: 'GET', path: '/api/projects/project-a/dioxus-sandbox/preview/' },
@@ -80,6 +81,19 @@ describe('project powered preview origins', () => {
     { method: 'GET', path: '/' },
   ])('rejects $method $path on the reserved project host', (route) => {
     expect(projectPoweredPreviewOriginDecision({ ...request, ...route }, port)).toBe('reject');
+  });
+
+  it('allows a same-origin server function POST only on the app path', () => {
+    const post = { method: 'POST', path: '/api/projects/project-a/dev-preview/app/api/save',
+      headers: { host, origin, 'sec-fetch-site': 'same-origin' } };
+    expect(projectPoweredPreviewOriginDecision(post, port)).toBe('allow');
+    expect(projectPoweredPreviewOriginDecision({ ...post, headers: { host } }, port)).toBe('reject');
+    expect(projectPoweredPreviewOriginDecision({ ...post, headers: {
+      host, origin: 'https://foreign.example', 'sec-fetch-site': 'cross-site',
+    } }, port)).toBe('reject');
+    expect(projectPoweredPreviewOriginDecision({ ...post, headers: {
+      host, 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'document',
+    } }, port)).toBe('reject');
   });
 
   it('rejects malformed project hosts, a wrong port, and unresolved server identity', () => {

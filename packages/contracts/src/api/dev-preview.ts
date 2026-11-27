@@ -6,7 +6,6 @@ export interface DevPreviewSessionInfo {
   projectId: string;
   template: DevPreviewTemplate;
   status: DevPreviewSessionStatus;
-  upstreamPort: number;
   proxyBasePath: string;
   /** Unix time in milliseconds. */
   startedAt: number;

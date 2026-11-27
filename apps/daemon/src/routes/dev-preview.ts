@@ -1,17 +1,67 @@
+import { randomBytes } from 'node:crypto';
 import { ServerResponse, STATUS_CODES, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { Express, Request, Response } from 'express';
+import type { Express, Request, RequestHandler, Response } from 'express';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
+import { requestWithWorkspaceNavigationScope, workspaceResourceContextFromRequest } from '../collab/workspace-resource-mutation.js';
 import {
-  isDevPreviewTemplate, proxyHttpRequest, proxyWebSocketUpgrade, setDevPreviewIsolationHeaders, type DevPreviewProxyService,
+  isDevPreviewTemplate, proxyHttpRequest, proxyWebSocketUpgrade, setDevPreviewIsolationHeaders,
+  type DevPreviewProxyService, type DevPreviewProxyTarget,
 } from '../dev-preview-proxy.js';
 import { sendApiError } from '../http/api-errors.js';
+import { requireLocalDaemonRequest } from '../http/local-daemon-request.js';
 import { projectPoweredPreviewOriginDecision } from '../http/powered-preview-origin.js';
 
 const ROOT = '/api/projects/:id/dev-preview';
 const APP = /^\/api\/projects\/([^/]+)\/dev-preview\/app(\/.*)?$/u;
 const PRIVATE_QUERY_PARAMS = new Set(['workspaceId', 'workspaceMemberId', 'odPreviewBridge', 'odMotionPreview']);
 const NAVIGATION_READ = { mode: 'read', allowNavigationQuery: true } as const;
+const SCOPE_COOKIE = 'odDevPreviewScope';
+const SCOPE_TTL_SECONDS = 300;
+const MAX_SESSION_SCOPES = 64;
+type Scope = { workspaceId: string; workspaceMemberId: string; expiresAt: number };
+// The same signal identifies this exact running session in both HTTP and WS.
+const sessionScopes = new WeakMap<AbortSignal, Map<string, Scope>>();
+const WORKSPACE_ID = 'x-od-workspace-id';
+const MEMBER_ID = 'x-od-workspace-member-id';
+
+function withPreviewScope<T extends { get(name: string): string | undefined; headers: IncomingMessage['headers'] }>(
+  req: T, query: string, session: DevPreviewProxyTarget | null,
+): T {
+  if (!session || req.headers[WORKSPACE_ID] !== undefined || req.headers[MEMBER_ID] !== undefined) return req;
+  const params = new URLSearchParams(query);
+  if (params.has('workspaceId') || params.has('workspaceMemberId')) return req;
+  const cookies = (req.headers.cookie ?? '').split(';').map((cookie) => cookie.trim())
+    .filter((cookie) => cookie.startsWith(SCOPE_COOKIE + '='));
+  if (cookies.length !== 1) return req;
+  const scope = sessionScopes.get(session.signal)?.get(cookies[0]!.slice(SCOPE_COOKIE.length + 1));
+  if (!scope || scope.expiresAt <= Date.now()) return req;
+  // Recheck the normal project read gate (revocation, deletion, etc.), using
+  // only the workspace pair authorized when this session minted the cookie.
+  return Object.assign(Object.create(req) as T, {
+    get(name: string) {
+      if (name.toLowerCase() === WORKSPACE_ID) return scope.workspaceId;
+      if (name.toLowerCase() === MEMBER_ID) return scope.workspaceMemberId;
+      return req.get(name);
+    },
+  });
+}
+
+function setPreviewScopeCookie(req: Request, res: Response, session: DevPreviewProxyTarget) {
+  const scoped = requestWithWorkspaceNavigationScope(req);
+  const context = scoped === 'conflict' ? null : workspaceResourceContextFromRequest(scoped);
+  if (!context || context === 'missing' || session.signal.aborted) return;
+  let scopes = sessionScopes.get(session.signal);
+  if (!scopes) sessionScopes.set(session.signal, scopes = new Map());
+  const now = Date.now();
+  for (const [token, scope] of scopes) if (scope.expiresAt <= now) scopes.delete(token);
+  while (scopes.size >= MAX_SESSION_SCOPES) scopes.delete(scopes.keys().next().value!);
+  const token = randomBytes(32).toString('base64url');
+  scopes.set(token, { workspaceId: context.workspaceId, workspaceMemberId: context.workspaceMemberId,
+    expiresAt: now + SCOPE_TTL_SECONDS * 1000 });
+  res.append('Set-Cookie', SCOPE_COOKIE + '=' + token + '; HttpOnly; SameSite=Lax; Max-Age=' + SCOPE_TTL_SECONDS
+    + '; Path=' + session.proxyBasePath);
+}
 
 export interface DevPreviewUpgradeHandlerDeps {
   devPreviewProxy: DevPreviewProxyService;
@@ -65,7 +115,9 @@ export function registerDevPreviewRoutes(app: Express, deps: RegisterDevPreviewR
     res.json(await devPreviewProxy.status(projectId, projectDir));
   });
 
-  app.post<{ id: string }>(ROOT + '/start', async (req, res) => {
+  // Starting or stopping Cargo executes or controls the daemon user's local
+  // toolchain. A remote workspace write grant alone does not permit that.
+  app.post<{ id: string }>(ROOT + '/start', requireLocalDaemonRequest, async (req, res) => {
     if (previewDecision(req, req.path, deps) === 'reject') return rejectPreviewOrigin(res);
     const projectId = req.params.id;
     if (!await authorizeProjectRequest(req, res, projectId, { mode: 'write', capability: 'writeFiles' })) return;
@@ -97,7 +149,7 @@ export function registerDevPreviewRoutes(app: Express, deps: RegisterDevPreviewR
     }
   });
 
-  app.post<{ id: string }>(ROOT + '/stop', async (req, res) => {
+  app.post<{ id: string }>(ROOT + '/stop', requireLocalDaemonRequest, async (req, res) => {
     if (previewDecision(req, req.path, deps) === 'reject') return rejectPreviewOrigin(res);
     const projectId = req.params.id;
     if (getProjectDir(projectId) === null) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
@@ -110,26 +162,37 @@ export function registerDevPreviewRoutes(app: Express, deps: RegisterDevPreviewR
     }
   });
 
-  // Express maps HEAD to GET handlers. The reserved host still only accepts
-  // GET; HEAD is available on the normal daemon host with no executable body.
-  app.get(APP, async (req, res) => {
+  // Express maps HEAD to GET handlers. HEAD is available only on the normal
+  // daemon host, with no executable body or preview scope cookie.
+  const proxyApp: RequestHandler = async (req, res) => {
     const target = parseAppRequest(req.originalUrl);
     if (!target) return sendApiError(res, 400, 'BAD_REQUEST', 'invalid dev preview path');
     const decision = previewDecision(req, target.path, deps);
-    if (decision === 'reject' || (req.method === 'GET' && decision !== 'allow')) return rejectPreviewOrigin(res);
+    if (decision === 'reject' || (req.method !== 'HEAD' && decision !== 'allow')) return rejectPreviewOrigin(res);
     setDevPreviewIsolationHeaders(res);
     if (getProjectDir(target.projectId) === null) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
-    if (!await authorizeProjectRequest(req, res, target.projectId, NAVIGATION_READ)) return;
     const session = devPreviewProxy.getRunningSession(target.projectId);
-    if (!session) return sendApiError(res, 409, 'CONFLICT', 'dev preview is not running');
+    const scopedReq = withPreviewScope(req, target.query, decision === 'allow' ? session : null);
+    if (!await authorizeProjectRequest(scopedReq, res, target.projectId, NAVIGATION_READ)) return;
+    if (!session || session.signal.aborted) return sendApiError(res, 409, 'CONFLICT', 'dev preview is not running');
     if (req.method === 'GET' && target.needsSlash) {
       // A slash is needed for generated relative JS imports and other assets.
       res.redirect(307, session.proxyBasePath + (target.query ? '?' + target.query : ''));
       return;
     }
-    proxyHttpRequest(session, target.upstreamPath, req, res, applyPreviewBridge
-      ? { applyPreviewBridge: (html, mime) => applyPreviewBridge(html, mime, req) } : {});
-  });
+    // Existing daemon call sites install express.json before this route.
+    // Re-encode only a parsed JSON body; form/binary bodies stream as-is.
+    const parsedBody = req.method === 'POST' && req.readableEnded && req.body !== undefined
+      ? Buffer.from(JSON.stringify(req.body)) : undefined;
+    proxyHttpRequest(session, target.upstreamPath, req, res, {
+      ...(parsedBody ? { parsedBody } : {}),
+      ...(applyPreviewBridge ? { applyPreviewBridge: (html, mime) => applyPreviewBridge(html, mime, req) } : {}),
+      ...(req.method === 'GET' && decision === 'allow'
+        ? { onHtmlResponse: () => setPreviewScopeCookie(req, res, session) } : {}),
+    });
+  };
+  app.get(APP, proxyApp);
+  app.post(APP, proxyApp);
 }
 
 function rejectPreviewOrigin(res: Response) {
@@ -158,9 +221,16 @@ function upgradeReadRequest(req: IncomingMessage, query: string) {
 export function createDevPreviewUpgradeHandler(deps: DevPreviewUpgradeHandlerDeps):
   (req: IncomingMessage, socket: Duplex, head: Buffer) => void {
   return (req, socket, head) => {
-    socket.on('error', () => socket.destroy());
     const target = parseAppRequest(req.url ?? '');
-    if (!target) return rejectUpgrade(socket, 404);
+    if (!target) {
+      // A malformed escape on an otherwise owned path is still our request.
+      if (APP.test((req.url ?? '').split('?')[0]!)) {
+        socket.on('error', () => socket.destroy());
+        rejectUpgrade(socket, 400);
+      }
+      return;
+    }
+    socket.on('error', () => socket.destroy());
     if (deps.hasDaemonApiAccess && !deps.hasDaemonApiAccess(req)) return rejectUpgrade(socket, 403);
     socket.pause();
     void Promise.resolve().then(async () => {
@@ -173,14 +243,14 @@ export function createDevPreviewUpgradeHandler(deps: DevPreviewUpgradeHandlerDep
         status(code: number) { outgoing.statusCode = code; return this; },
         json() { return this; },
       }) as unknown as Response;
-      const readRequest = upgradeReadRequest(req, target.query);
+      const session = deps.devPreviewProxy.getRunningSession(target.projectId);
+      const readRequest = withPreviewScope(upgradeReadRequest(req, target.query), target.query, session);
       if (!await deps.authorizeProjectRequest(readRequest, gateResponse, target.projectId, NAVIGATION_READ)) {
         rejectUpgrade(socket, gateResponse.statusCode >= 400 ? gateResponse.statusCode : 403);
         return;
       }
       if (socket.destroyed || socket.writableEnded) return;
-      const session = deps.devPreviewProxy.getRunningSession(target.projectId);
-      if (!session) return rejectUpgrade(socket, 409);
+      if (!session || session.signal.aborted) return rejectUpgrade(socket, 409);
       proxyWebSocketUpgrade(session, target.upstreamPath, req, socket, head);
     }).catch(() => rejectUpgrade(socket, 500));
   };

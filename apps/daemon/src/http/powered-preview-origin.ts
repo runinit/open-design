@@ -36,9 +36,9 @@ function isProjectPreviewHost(hostname: string | undefined): boolean {
 }
 
 /**
- * Project preview hosts are reserved for GETs of that project's powered
- * files, live preview app and Dioxus sandbox assets. Check the target and
- * source before any API exception; a preview cannot regain daemon access by
+ * Project preview hosts are reserved for that project's powered files,
+ * live preview app (including server-function POSTs), and sandbox assets.
+ * Check both target and source; a preview cannot regain daemon access by
  * targeting the normal loopback host.
  * The hostname hash names an origin, rather than granting project authority.
  */
@@ -53,11 +53,13 @@ export function projectPoweredPreviewOriginDecision(
   const sourceIsPreview = isProjectPreviewHost(origin?.hostname)
     || isProjectPreviewHost(referer?.hostname);
   if (!targetIsPreview) return sourceIsPreview ? 'reject' : null;
-  if (!daemonPort || target?.port !== String(daemonPort) || request.method !== 'GET') {
+  if (!daemonPort || target?.port !== String(daemonPort)) {
     return 'reject';
   }
-  const match = /^\/api\/projects\/([^/]+)\/(?:(?:powered|dioxus-sandbox\/preview)\/.+|dev-preview\/app(?:\/.*)?)$/u.exec(request.path);
+  const match = /^\/api\/projects\/([^/]+)\/(?:(?:powered|dioxus-sandbox\/preview)\/.+|(dev-preview\/app)(?:\/.*)?)$/u.exec(request.path);
   if (!match) return 'reject';
+  const appPost = request.method === 'POST' && match[2] !== undefined;
+  if (request.method !== 'GET' && !appPost) return 'reject';
   let projectId: string;
   try {
     projectId = decodeURIComponent(match[1]!);
@@ -68,11 +70,11 @@ export function projectPoweredPreviewOriginDecision(
   if (target.hostname !== expectedHost) return 'reject';
   const expectedOrigin = new URL(`http://${expectedHost}:${daemonPort}`).origin;
   const originHeader = header(request.headers.origin);
-  if (originHeader && originHeader !== expectedOrigin) return 'reject';
+  if ((appPost || originHeader) && originHeader !== expectedOrigin) return 'reject';
   if (sourceIsPreview && referer && referer.origin !== expectedOrigin) return 'reject';
   const site = header(request.headers['sec-fetch-site']);
   const destination = header(request.headers['sec-fetch-dest']);
-  if (site && site !== 'same-origin' && destination !== 'document' && destination !== 'iframe') {
+  if (site && site !== 'same-origin' && (appPost || (destination !== 'document' && destination !== 'iframe'))) {
     return 'reject';
   }
   return 'allow';

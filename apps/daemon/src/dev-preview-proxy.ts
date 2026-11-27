@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { request, STATUS_CODES, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -10,7 +10,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DevPreviewSessionInfo, DevPreviewStartRequest, DevPreviewStatusResponse, DevPreviewTemplate,
 } from '@open-design/contracts';
-import { collectProcessTreePids, listProcessSnapshots, stopProcesses, terminateProcessGroup } from '@open-design/platform';
+import {
+  captureProcessSnapshot, collectProcessTreePids, isProcessAlive, isProcessGroupAlive, listProcessSnapshots,
+  readProcessIdentities, selectOwnedProcessTree, stopProcesses, terminateProcessGroup,
+} from '@open-design/platform';
 import { load } from 'cheerio';
 
 const LOOPBACK = '127.0.0.1';
@@ -22,6 +25,23 @@ const MAX_HTML_BYTES = 4 * 1024 * 1024;
 const MAX_LOG_LINES = 200;
 const MAX_LOG_LINE_CHARS = 2_048;
 const MAX_LOG_BYTES = 64 * 1024;
+const READY_STALL_MS: Record<DevPreviewTemplate, number> = { dx: 120_000, trunk: 300_000, leptos: 600_000 };
+const READY_HARD_LIMIT_MS = 20 * 60_000;
+// OS wall-clock process ages (e.g. ps lstart) can lag the spawn clock slightly.
+const SPAWN_CLOCK_TOLERANCE_MS = 2_000;
+const TOOLCHAIN_ENV = [
+  'PATH', 'HOME', 'USERPROFILE', 'CARGO_HOME', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN',
+  'TMP', 'TEMP', 'TMPDIR', 'SystemRoot', 'SystemDrive', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'LC_ALL',
+];
+
+function rustPreviewEnv(overrides: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of TOOLCHAIN_ENV) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return Object.assign(env, overrides);
+}
 
 export function isDevPreviewTemplate(value: unknown): value is DevPreviewTemplate {
   return value === 'dx' || value === 'trunk' || value === 'leptos';
@@ -60,16 +80,20 @@ function checkPort(port: number): number {
 }
 
 export function buildTemplateSpawnSpec(
-  template: DevPreviewTemplate, port: number, reloadPort?: number,
+  template: DevPreviewTemplate, port: number, reloadPort?: number, proxyBasePath?: string,
 ): { bin: string; args: string[]; env?: NodeJS.ProcessEnv } {
   const portArg = String(checkPort(port));
   switch (template) {
-    case 'dx': return { bin: 'dx', args: ['serve', '--platform', 'web', '--addr', LOOPBACK, '--port', portArg] };
-    case 'trunk': return { bin: 'trunk', args: ['serve', '--address', LOOPBACK, '--port', portArg] };
+    case 'dx': return { bin: 'dx', args: ['serve', '--platform', 'web', '--addr', LOOPBACK, '--port', portArg,
+      ...(proxyBasePath ? ['--base-path', proxyBasePath.replace(/^\/|\/$/g, '')] : [])] };
+    case 'trunk': return { bin: 'trunk', args: ['serve', '--address', LOOPBACK, '--port', portArg,
+      ...(proxyBasePath ? ['--public-url', proxyBasePath] : [])] };
     case 'leptos':
       if (reloadPort === undefined || reloadPort === port) throw new RangeError('Leptos needs a separate reload port');
       return {
         bin: 'cargo', args: ['leptos', 'watch'],
+        // Keep the project's site-pkg-dir (cargo-leptos defaults to "pkg").
+        // It names an output directory, not the HTTP mount path.
         env: { LEPTOS_SITE_ADDR: LOOPBACK + ':' + portArg, LEPTOS_RELOAD_PORT: String(checkPort(reloadPort)) },
       };
     default: throw new TypeError('unsupported dev preview template');
@@ -90,10 +114,10 @@ async function allocateLoopbackPort(): Promise<number> {
   });
 }
 
-async function waitForHttp(port: number, signal: AbortSignal): Promise<void> {
+async function waitForHttp(port: number, signal: AbortSignal, pathname: string): Promise<void> {
   while (!signal.aborted) {
     const listening = await new Promise<boolean>((resolve) => {
-      const probe = request({ hostname: LOOPBACK, port, method: 'GET', path: '/', signal, agent: false }, (response) => {
+      const probe = request({ hostname: LOOPBACK, port, method: 'GET', path: pathname, signal, agent: false }, (response) => {
         // Even a build-error page proves the dev server is listening.
         response.destroy();
         resolve(true);
@@ -108,9 +132,11 @@ async function waitForHttp(port: number, signal: AbortSignal): Promise<void> {
 }
 
 export interface DevPreviewProxyServiceOptions {
+  runtimeDataDir?: string;
   spawnFn?: (bin: string, args: string[], options: SpawnOptions) => ChildProcess;
   allocatePortFn?: () => Promise<number>;
   readinessCheckFn?: (port: number, signal: AbortSignal) => Promise<void>;
+  /** Override the no-progress timeout, not the hard readiness limit. */
   readinessTimeoutMs?: number;
   shutdownGraceMs?: number;
 }
@@ -120,25 +146,32 @@ export interface DevPreviewProxyTarget {
   readonly reloadPort?: number;
   readonly proxyBasePath: string;
   readonly signal: AbortSignal;
+  readonly template: DevPreviewTemplate;
   touch(): void;
+  /** Returns the idempotent close callback for an accepted tunnel. */
+  openWebSocket(): () => void;
 }
 
 export type DevPreviewStartOptions = DevPreviewStartRequest & { projectId: string; projectDir: string };
 type Session = {
   info: DevPreviewSessionInfo;
+  upstreamPort: number;
   projectDir: string;
   child: ChildProcess;
   hasExited: boolean;
   exited: Promise<void>;
   controller: AbortController;
   readinessTimer?: NodeJS.Timeout;
+  hardReadinessTimer?: NodeJS.Timeout;
   idleTimer?: NodeJS.Timeout;
   termination?: Promise<void>;
   reloadPort?: number;
+  activeWebSockets: number;
+  processRecord?: Promise<string | undefined>;
   snapshotLogs(): string[];
 };
 
-function captureLogs(child: ChildProcess): () => string[] {
+function captureLogs(child: ChildProcess, onProgress: () => void): () => string[] {
   const entries: Array<{ line: string; bytes: number }> = [];
   const partials = new Map<Readable, string>();
   let bytes = 0;
@@ -154,6 +187,7 @@ function captureLogs(child: ChildProcess): () => string[] {
     stream.setEncoding('utf8');
     stream.on('error', () => {});
     stream.on('data', (chunk: string) => {
+      if (chunk.length) onProgress();
       const lines = (partials.get(stream) ?? '').concat(chunk).split(/\r\n|\n|\r/);
       partials.set(stream, lines.pop()!.slice(-MAX_LOG_LINE_CHARS));
       for (const line of lines) if (line) add(line);
@@ -185,6 +219,94 @@ function waitForExit(session: Session, deadlineMs: number): Promise<boolean> {
   });
 }
 
+interface DevPreviewProcessRecord {
+  pid: number;
+  pgid: number | null;
+  ownerPid: number;
+  startedAtMs: number;
+}
+
+function processRecordDirectory(runtimeDataDir: string): string {
+  return path.join(runtimeDataDir, 'run', 'dev-preview');
+}
+
+async function recordDevPreviewProcess(
+  runtimeDataDir: string, pid: number, spawnedAtMs: number, spawnReturnedAtMs: number,
+): Promise<string | undefined> {
+  const pgid = process.platform === 'win32' ? null : pid;
+  const identity = (await readProcessIdentities([pid])).get(pid);
+  if (!identity && !isProcessAlive(pid) && !isProcessGroupAlive(pgid)) return;
+  if (!identity || identity.startedAtMs === null || identity.processGroupId !== pgid || identity.ppid !== process.pid
+    || identity.startedAtMs < spawnedAtMs - identity.startedAtResolutionMs - SPAWN_CLOCK_TOLERANCE_MS
+    || identity.startedAtMs > spawnReturnedAtMs + SPAWN_CLOCK_TOLERANCE_MS) {
+    throw new Error('Could not verify dev preview process identity');
+  }
+  const dir = processRecordDirectory(runtimeDataDir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, randomUUID() + '.json');
+  const pending = file + '.tmp';
+  const record: DevPreviewProcessRecord = { pid, pgid, ownerPid: process.pid, startedAtMs: identity.startedAtMs };
+  try {
+    await writeFile(pending, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
+    await rename(pending, file);
+  } catch (error) {
+    await rm(pending, { force: true });
+    throw error;
+  }
+  return file;
+}
+
+function isDevPreviewProcessRecord(value: unknown): value is DevPreviewProcessRecord {
+  if (!value || typeof value !== 'object') return false;
+  const { pid, pgid, ownerPid, startedAtMs } = value as Partial<DevPreviewProcessRecord>;
+  return Number.isSafeInteger(pid) && pid! > 1 && Number.isSafeInteger(ownerPid) && ownerPid! > 0
+    && pid !== ownerPid && pgid === (process.platform === 'win32' ? null : pid)
+    && Number.isSafeInteger(startedAtMs) && startedAtMs! > 0;
+}
+
+/** Reap only groups still led by the recorded process; never signal a bare, recycled PID/PGID. */
+export async function reapLeftoverDevPreviewProcesses(runtimeDataDir: string): Promise<void> {
+  const dir = processRecordDirectory(runtimeDataDir);
+  const entries = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const results = await Promise.allSettled(entries.filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+    .map(async ({ name }) => {
+      const file = path.join(dir, name);
+      let record: unknown;
+      try {
+        record = JSON.parse(await readFile(file, 'utf8'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+      if (!isDevPreviewProcessRecord(record)) return rm(file, { force: true });
+      const { pid, pgid, ownerPid, startedAtMs } = record;
+      // Another daemon using this data root may still own the preview.
+      if (isProcessAlive(ownerPid) || pid === process.pid) return;
+      const identity = (await readProcessIdentities([pid])).get(pid);
+      if (!identity) {
+        if (isProcessAlive(pid) || isProcessGroupAlive(pgid)) throw new Error('Unverifiable leftover dev preview group ' + pid);
+      } else if (identity.startedAtMs === null) {
+        throw new Error('Unverifiable leftover dev preview process ' + pid);
+      } else if (identity.startedAtMs === startedAtMs && identity.processGroupId === pgid) {
+        const options = { termGraceMs: DEFAULT_GRACE_MS, killGraceMs: KILL_GRACE_MS };
+        if (pgid !== null) {
+          const { survived } = await terminateProcessGroup(pgid, options);
+          if (survived) throw new Error('Leftover dev preview group survived: ' + pgid);
+        } else {
+          const tree = selectOwnedProcessTree([{ ...identity, startedAtMs }], await captureProcessSnapshot());
+          const { remainingPids } = await stopProcesses(tree.map((entry) => entry.pid), options);
+          if (remainingPids.length) throw new Error('Leftover dev preview process tree survived: ' + pid);
+        }
+      }
+      await rm(file, { force: true });
+    }));
+  const errors = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
+  if (errors.length) throw new AggregateError(errors, 'Dev preview process reap failed');
+}
+
 export interface DevPreviewProxyService {
   /** Returns after spawning; poll status until the process is running or has failed. */
   start(options: DevPreviewStartOptions): Promise<DevPreviewSessionInfo>;
@@ -197,9 +319,10 @@ export interface DevPreviewProxyService {
 export function createDevPreviewProxyService({
   spawnFn = spawn,
   allocatePortFn = allocateLoopbackPort,
-  readinessCheckFn = waitForHttp,
-  readinessTimeoutMs = 30_000,
+  readinessCheckFn,
+  readinessTimeoutMs,
   shutdownGraceMs = DEFAULT_GRACE_MS,
+  runtimeDataDir,
 }: DevPreviewProxyServiceOptions = {}): DevPreviewProxyService {
   const sessions = new Map<string, Session>();
   const operations = new Map<string, Promise<unknown>>();
@@ -230,6 +353,8 @@ export function createDevPreviewProxyService({
     session.info.status = error ? 'error' : 'stopped';
     if (error) session.info.error = error;
     clearTimeout(session.readinessTimer);
+    delete session.readinessTimer;
+    clearTimeout(session.hardReadinessTimer);
     clearTimeout(session.idleTimer);
     session.controller.abort();
     // Deferring signal delivery lets even a synchronous mock exit callback see the same termination.
@@ -254,7 +379,9 @@ export function createDevPreviewProxyService({
         }
       }
       if (!await waitForExit(session, KILL_GRACE_MS)) throw new Error('Could not terminate dev preview process');
-      reservedPorts.delete(session.info.upstreamPort);
+      const file = await session.processRecord?.catch(() => undefined);
+      if (file) await rm(file, { force: true });
+      reservedPorts.delete(session.upstreamPort);
       if (session.reloadPort !== undefined) reservedPorts.delete(session.reloadPort);
     });
     session.termination = work.catch((failure: unknown) => {
@@ -267,13 +394,17 @@ export function createDevPreviewProxyService({
   }
 
   function armIdleTimer(session: Session) {
+    if (session.controller.signal.aborted || session.activeWebSockets > 0) return;
     session.idleTimer = setTimeout(() => {
       void terminate(session, shutdownGraceMs).catch(() => {});
     }, session.info.idleTimeoutMs).unref();
   }
 
   function snapshot(session: Session): DevPreviewSessionInfo {
-    return { ...session.info, recentLogs: session.snapshotLogs() };
+    const ports = new RegExp('\\b(?:' + [session.upstreamPort, session.reloadPort].filter(Boolean).join('|') + ')\\b', 'g');
+    const redact = (text: string) => text.replace(ports, '[preview port]');
+    return { ...session.info, ...(session.info.error ? { error: redact(session.info.error) } : {}),
+      recentLogs: session.snapshotLogs().map(redact) };
   }
 
   return {
@@ -291,16 +422,21 @@ export function createDevPreviewProxyService({
       }
 
       const port = await reservePort();
+      const proxyBasePath = '/api/projects/' + encodeURIComponent(projectId) + '/dev-preview/app/';
       let reloadPort: number | undefined;
       let child: ChildProcess;
+      let spawnedAtMs: number;
+      let spawnReturnedAtMs: number;
       try {
         reloadPort = selected === 'leptos' ? await reservePort() : undefined;
         if (closing) throw new Error('Dev preview service is shutting down');
-        const spec = buildTemplateSpawnSpec(selected, port, reloadPort);
+        const spec = buildTemplateSpawnSpec(selected, port, reloadPort, proxyBasePath);
+        spawnedAtMs = Date.now();
         child = spawnFn(spec.bin, spec.args, {
-          cwd: projectDir, env: { ...process.env, ...spec.env },
+          cwd: projectDir, env: rustPreviewEnv(spec.env),
           shell: false, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32',
         });
+        spawnReturnedAtMs = Date.now();
       } catch (error) {
         reservedPorts.delete(port);
         if (reloadPort !== undefined) reservedPorts.delete(reloadPort);
@@ -310,16 +446,16 @@ export function createDevPreviewProxyService({
       const now = Date.now();
       let markExited!: () => void;
       const exited = new Promise<void>((resolve) => { markExited = resolve; });
+      const snapshotLogs = captureLogs(child, () => session.readinessTimer?.refresh());
       const session: Session = {
         info: {
-          projectId, template: selected, status: 'starting', upstreamPort: port,
-          proxyBasePath: '/api/projects/' + encodeURIComponent(projectId) + '/dev-preview/app/',
+          projectId, template: selected, status: 'starting', proxyBasePath,
           startedAt: now, lastActivityAt: now,
           idleTimeoutMs: Number.isFinite(idleTimeoutMs) ? Math.min(3_600_000, Math.max(30_000, Math.trunc(idleTimeoutMs!))) : DEFAULT_IDLE_MS,
           exitCode: null, recentLogs: [],
         },
-        projectDir, child, hasExited: false, exited, controller: new AbortController(),
-        ...(reloadPort !== undefined ? { reloadPort } : {}), snapshotLogs: captureLogs(child),
+        projectDir, child, hasExited: false, exited, controller: new AbortController(), upstreamPort: port,
+        activeWebSockets: 0, ...(reloadPort !== undefined ? { reloadPort } : {}), snapshotLogs,
       };
       sessions.set(projectId, session);
       const fail = (error: string) => {
@@ -335,10 +471,27 @@ export function createDevPreviewProxyService({
         if (!child.pid) { session.hasExited = true; markExited(); }
         fail(error.message);
       });
-      session.readinessTimer = setTimeout(() => fail('Dev preview server did not become ready'), readinessTimeoutMs).unref();
-      void Promise.resolve().then(() => readinessCheckFn(port, session.controller.signal)).then(() => {
+      if (runtimeDataDir !== undefined && child.pid) {
+        session.processRecord = recordDevPreviewProcess(runtimeDataDir, child.pid, spawnedAtMs, spawnReturnedAtMs);
+        try {
+          await session.processRecord;
+        } catch (error) {
+          await terminate(session, shutdownGraceMs, 'Could not persist dev preview process record');
+          throw error;
+        }
+      }
+      if (session.controller.signal.aborted) return snapshot(session);
+      session.readinessTimer = setTimeout(() => fail('Dev preview server did not become ready (no compiler progress)'),
+        readinessTimeoutMs ?? READY_STALL_MS[selected]).unref();
+      session.hardReadinessTimer = setTimeout(() => fail('Dev preview server did not become ready (time limit)'),
+        READY_HARD_LIMIT_MS).unref();
+      void Promise.resolve().then(() => readinessCheckFn
+        ? readinessCheckFn(port, session.controller.signal)
+        : waitForHttp(port, session.controller.signal, selected === 'leptos' ? '/' : proxyBasePath)).then(() => {
         if (session.controller.signal.aborted) return;
         clearTimeout(session.readinessTimer);
+        delete session.readinessTimer;
+        clearTimeout(session.hardReadinessTimer);
         session.info.status = 'running';
         session.info.lastActivityAt = Date.now();
         armIdleTimer(session);
@@ -357,13 +510,29 @@ export function createDevPreviewProxyService({
     getRunningSession(projectId) {
       const session = sessions.get(projectId);
       if (closing || !session || session.info.status !== 'running' || session.controller.signal.aborted) return null;
+      const touch = () => {
+        if (session.controller.signal.aborted) return;
+        session.info.lastActivityAt = Date.now();
+        if (session.activeWebSockets === 0) session.idleTimer?.refresh();
+      };
       return {
-        upstreamPort: session.info.upstreamPort, proxyBasePath: session.info.proxyBasePath, signal: session.controller.signal,
+        upstreamPort: session.upstreamPort, proxyBasePath: session.info.proxyBasePath, signal: session.controller.signal,
+        template: session.info.template,
         ...(session.reloadPort !== undefined ? { reloadPort: session.reloadPort } : {}),
-        touch() {
-          if (session.controller.signal.aborted) return;
-          session.info.lastActivityAt = Date.now();
-          session.idleTimer?.refresh();
+        touch,
+        openWebSocket() {
+          ++session.activeWebSockets;
+          clearTimeout(session.idleTimer);
+          delete session.idleTimer;
+          touch();
+          let closed = false;
+          return () => {
+            if (closed) return;
+            closed = true;
+            --session.activeWebSockets;
+            touch();
+            armIdleTimer(session);
+          };
         },
       };
     },
@@ -382,13 +551,27 @@ export function createDevPreviewProxyService({
 }
 
 const INLINE_DEV_PATH = /^\/(?:assets\/|wasm\/|pkg\/|_dioxus(?=$|[/?#])|_trunk\/|\.well-known\/trunk\/|[\w.-]+\.(?:m?js|css|wasm)(?=$|[?#]))/i;
+const APP_API_PATH = /^\/api\/(?!projects(?:[/?#]|$))/i;
 
 export function rewriteProxiedDevPreviewHtml(
   html: string, proxyBasePath: string, options: { injectBridgeScript?: string } = {},
 ): string {
   const prefix = proxyBasePath.replace(/\/$/, '');
-  const rebase = (url: string) => /^\/(?![/\\])/.test(url) && !/^\/api(?:[/?#]|$)/i.test(url)
+  const rebase = (url: string) => /^\/(?![/\\])/.test(url) && !/^\/api\/projects(?:[/?#]|$)/i.test(url)
     && url !== prefix && !url.startsWith(prefix + '/') ? prefix + url : url;
+  const rebaseCss = (css: string) => css.replace(
+    /\burl\(\s*(?:(["'])(\/[^"']*)\1|(\/[^\s)]+))\s*\)/gi,
+    (match, _quote: string | undefined, quoted: string | undefined, unquoted: string | undefined) => {
+      const url = quoted ?? unquoted!;
+      return match.replace(url, rebase(url));
+    },
+  );
+  // srcset candidates consume a URL token first, then optional descriptors
+  // up to the next comma. The URL itself may contain commas (e.g. data:).
+  const rebaseSrcset = (srcset: string) => srcset.replace(
+    /(^|,)(\s*)([^\s,]+(?:,[^\s,]+)*)([^,]*)/g,
+    (_match, comma: string, space: string, url: string, descriptors: string) => comma + space + rebase(url) + descriptors,
+  );
   const $ = load(html, { sourceCodeLocationInfo: true });
   const edits: { start: number; end: number; text: string }[] = [];
   function edit(start: number, end: number, transform: (source: string) => string) {
@@ -396,19 +579,28 @@ export function rewriteProxiedDevPreviewHtml(
     const text = transform(source);
     if (text !== source) edits.push({ start, end, text });
   }
-  $('[href], [src], script').each((_index, node) => {
+  $('[href], [src], [srcset], [style], form[action], style, script').each((_index, node) => {
     const location = node.sourceCodeLocation;
     if (!location?.startTag) return;
     const attrs = 'attrs' in location
       ? location.attrs as Record<string, { startOffset: number; endOffset: number }>
       : undefined;
-    for (const name of ['href', 'src']) {
+    for (const name of ['href', 'src', 'srcset', 'style', 'action']) {
       const attr = attrs?.[name];
       if (!attr) continue;
       edit(attr.startOffset, attr.endOffset, (source) => source.replace(
-        /^([^=]+\s*=\s*["']?\s*)([^"'\s]+)/,
-        (_match, assignment: string, url: string) => assignment + rebase(url),
+        /^([^=]+=\s*)(?:"([^"]*)"|'([^']*)'|([^\s]+))$/,
+        (_match, assignment: string, double: string | undefined, single: string | undefined, bare: string | undefined) => {
+          const value = double ?? single ?? bare!;
+          const quote = double !== undefined ? '"' : single !== undefined ? "'" : '';
+          const rewritten = name === 'style' ? rebaseCss(value) : name === 'srcset' ? rebaseSrcset(value)
+            : value.replace(/^\s*\S+/, (url) => url.replace(/\S+/, rebase));
+          return assignment + quote + rewritten + quote;
+        },
       ));
+    }
+    if (node.name === 'style') {
+      edit(location.startTag.endOffset, location.endTag?.startOffset ?? html.length, rebaseCss);
     }
     const type = ($(node).attr('type') ?? '').trim().toLowerCase();
     if (node.name !== 'script' || $(node).attr('src') !== undefined || $(node).attr('data-od-dev-preview-hmr') !== undefined
@@ -417,7 +609,8 @@ export function rewriteProxiedDevPreviewHtml(
       /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|`(?:\\[\s\S]|[^`\\])*`|("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')/g,
       (match, literal: string | undefined) => {
         const url = literal?.slice(1, -1);
-        return literal && url && INLINE_DEV_PATH.test(url) ? literal[0] + rebase(url) + literal[0] : match;
+        return literal && url && (INLINE_DEV_PATH.test(url) || APP_API_PATH.test(url))
+          ? literal[0] + rebase(url) + literal[0] : match;
       },
     ));
   });
@@ -436,7 +629,7 @@ export function rewriteProxiedDevPreviewHtml(
   return output.join('');
 }
 
-const HMR_PATHS = ['/_dioxus', '/_trunk/ws', '/.well-known/trunk/ws', '/live_reload'];
+const HMR_PATHS = ['/_dioxus', '/_dioxus/build_status', '/_trunk/ws', '/.well-known/trunk/ws', '/live_reload'];
 
 /** Dioxus constructs /_dioxus in WASM, and Leptos builds its socket URL using a separate port. */
 function injectHmrAdapter(html: string, session: DevPreviewProxyTarget): string {
@@ -445,19 +638,39 @@ function injectHmrAdapter(html: string, session: DevPreviewProxyTarget): string 
   const root = $('html').get(0)?.sourceCodeLocation?.startTag?.endOffset;
   const offset = head ?? root ?? (/^\s*<!doctype[^>]*>/i.exec(html)?.[0].length ?? 0);
   const args = JSON.stringify({
-    base: session.proxyBasePath, paths: HMR_PATHS, port: session.upstreamPort, reload: session.reloadPort,
+    base: session.proxyBasePath, paths: HMR_PATHS, leptos: session.template === 'leptos',
   }).replace(/</g, '\\u003c');
   const script = [
     '<script data-od-dev-preview-hmr>(() => {',
-    'const { base, paths, port, reload } = ' + args + ';',
+    'const { base, paths, leptos } = ' + args + ';',
+    // Leptos server functions may build root-relative requests from WASM.
+    // Keep them on the preview route without allowing /api on its origin.
+    'if (leptos) {',
+    'const fetch = window.fetch.bind(window);',
+    'window.fetch = (input, init) => {',
+    'let url; try { url = new URL(input instanceof Request ? input.url : input, location.href); } catch {}',
+    'if (url && url.origin === location.origin && url.pathname.startsWith("/api/")',
+    '&& !/^\\/api\\/projects(?:\\/|$)/i.test(url.pathname)) {',
+    'url.pathname = base + url.pathname.slice(1);',
+    'if (input instanceof Request) {',
+    'const source = new Request(input, init);',
+    'input = new Request(url, { method: source.method, headers: source.headers, body: source.body,',
+    'mode: source.mode === "navigate" ? "same-origin" : source.mode, credentials: source.credentials,',
+    'cache: source.cache, redirect: source.redirect, referrer: source.referrer, referrerPolicy: source.referrerPolicy,',
+    'integrity: source.integrity, keepalive: source.keepalive, signal: source.signal, duplex: source.duplex });',
+    'init = undefined;',
+    '} else input = url;',
+    '}',
+    'return fetch(input, init);',
+    '};',
+    '}',
     'const ws = location.protocol === "https:" ? "wss:" : "ws:";',
     'window.WebSocket = class extends window.WebSocket {',
     'constructor(input, ...protocols) {',
     'let url; try { url = new URL(input, location.href); } catch {}',
     'if (url && ["ws:", "wss:", "http:", "https:"].includes(url.protocol) && !url.username && !url.password) {',
-    'const localTool = [location.hostname, "127.0.0.1", "localhost"].includes(url.hostname)',
-    '&& [port, reload].includes(Number(url.port));',
-    'if ((url.host === location.host || localTool) && paths.includes(url.pathname)) {',
+    'const localTool = [location.hostname, "127.0.0.1", "localhost"].includes(url.hostname);',
+    'if (localTool && paths.includes(url.pathname)) {',
     'input = ws + "//" + location.host + base + url.pathname.slice(1) + url.search;',
     '}',
     'if (typeof input === "string" && input.startsWith(ws + "//" + location.host + base)) {',
@@ -476,7 +689,7 @@ function injectHmrAdapter(html: string, session: DevPreviewProxyTarget): string 
   return html.slice(0, offset) + script + html.slice(offset);
 }
 
-const HTTP_HEADERS_IN = ['accept', 'accept-language', 'range', 'content-type', 'content-length'];
+const HTTP_HEADERS_IN = ['accept', 'accept-language', 'range', 'content-type', 'content-length', 'content-encoding'];
 const HTTP_HEADERS_OUT = ['content-type', 'content-length', 'content-encoding', 'content-range', 'accept-ranges'];
 const WS_HEADERS_IN = ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions'];
 const WS_HEADERS_OUT = ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions'];
@@ -510,12 +723,20 @@ function validUpstreamPath(upstreamPath: string): boolean {
 
 export interface ProxyDevPreviewHttpOptions {
   applyPreviewBridge?: (html: string, mime: string) => string | Buffer;
+  onHtmlResponse?: () => void;
+  parsedBody?: Buffer;
+}
+
+function mountedUpstreamPath(session: DevPreviewProxyTarget, upstreamPath: string): string {
+  return session.template === 'dx' || session.template === 'trunk'
+    ? session.proxyBasePath + upstreamPath.slice(1) : upstreamPath;
 }
 
 export function proxyHttpRequest(
   session: DevPreviewProxyTarget, upstreamPath: string, req: IncomingMessage, res: ServerResponse,
   options: ProxyDevPreviewHttpOptions = {},
 ): void {
+  if (res.destroyed || res.writableEnded) return;
   if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'POST') {
     res.writeHead(405).end();
     return;
@@ -529,18 +750,25 @@ export function proxyHttpRequest(
   const headers = pickHeaders(req.headers, HTTP_HEADERS_IN);
   headers['accept-encoding'] = 'identity';
   if (req.method !== 'POST') delete headers['content-length'];
+  if (options.parsedBody) {
+    headers['content-length'] = String(options.parsedBody.length);
+    delete headers['content-encoding']; // Express already decompressed the parsed JSON.
+  }
   const port = checkPort(session.upstreamPort);
   const localOrigin = 'http://' + LOOPBACK + ':' + port;
-  const upstream = request({ hostname: LOOPBACK, port, path: upstreamPath, method: req.method, headers,
+  const mountedPath = mountedUpstreamPath(session, upstreamPath);
+  const upstream = request({ hostname: LOOPBACK, port, path: mountedPath, method: req.method, headers,
     agent: false, signal: session.signal }, (response) => {
     response.on('error', () => fail());
     const status = response.statusCode ?? 502;
     const outgoing = pickHeaders(response.headers, HTTP_HEADERS_OUT);
     if (response.headers.location && status >= 300 && status < 400) {
       try {
-        const destination = new URL(response.headers.location, localOrigin + upstreamPath);
+        const destination = new URL(response.headers.location, localOrigin + mountedPath);
         if (destination.origin !== localOrigin) throw new Error('Off-origin dev preview redirect');
-        outgoing.location = session.proxyBasePath + destination.pathname.slice(1) + destination.search + destination.hash;
+        const pathname = destination.pathname.startsWith(session.proxyBasePath) ? destination.pathname
+          : session.proxyBasePath + destination.pathname.slice(1);
+        outgoing.location = pathname + destination.search + destination.hash;
       } catch {
         fail();
         return;
@@ -551,7 +779,9 @@ export function proxyHttpRequest(
     }
     const mime = outgoing['content-type'] ?? 'application/octet-stream';
     outgoing['content-type'] = mime;
-    if (req.method === 'HEAD' || status === 204 || status === 304 || !/^text\/html(?:\s*;|\s*$)/i.test(mime)) {
+    const isHtml = /^text\/html(?:\s*;|\s*$)/i.test(mime);
+    if (req.method === 'HEAD' && isHtml) delete outgoing['content-length'];
+    if (req.method === 'HEAD' || status === 204 || status === 304 || !isHtml) {
       res.writeHead(status, outgoing);
       response.pipe(res);
       return;
@@ -578,6 +808,7 @@ export function proxyHttpRequest(
         outgoing['content-type'] = 'text/html; charset=utf-8';
         outgoing['content-length'] = String(Buffer.byteLength(body));
         delete outgoing['content-encoding'];
+        if (status >= 200 && status < 300) options.onHtmlResponse?.();
         res.writeHead(status, outgoing).end(body);
       } catch {
         fail();
@@ -593,7 +824,8 @@ export function proxyHttpRequest(
   upstream.on('error', fail);
   upstream.setTimeout(UPSTREAM_TIMEOUT_MS, fail);
   res.on('close', () => upstream.destroy());
-  if (req.method === 'POST') req.pipe(upstream);
+  if (options.parsedBody) upstream.end(options.parsedBody);
+  else if (req.method === 'POST') req.pipe(upstream);
   else upstream.end();
 }
 
@@ -608,14 +840,21 @@ export function proxyWebSocketUpgrade(
     return;
   }
   session.touch();
-  const port = checkPort(upstreamPath.split('?')[0] === '/live_reload' ? session.reloadPort ?? session.upstreamPort : session.upstreamPort);
+  const pathname = upstreamPath.split('?', 1)[0];
+  const port = checkPort(pathname === '/live_reload' ? session.reloadPort ?? session.upstreamPort : session.upstreamPort);
   const headers = pickHeaders(req.headers, WS_HEADERS_IN);
   headers.connection = 'Upgrade';
   headers.upgrade = 'websocket';
   if (req.headers.origin) headers.origin = 'http://' + LOOPBACK + ':' + port;
-  const upstream = request({ hostname: LOOPBACK, port, path: upstreamPath, method: 'GET', headers, agent: false });
+  // dx keeps its devtools router at the upstream root, outside the native
+  // static app mount. Trunk mounts its reload endpoint under the public URL.
+  const dioxusDevtools = session.template === 'dx' && (pathname === '/_dioxus' || pathname?.startsWith('/_dioxus/'));
+  const upstream = request({ hostname: LOOPBACK, port, path: dioxusDevtools ? upstreamPath : mountedUpstreamPath(session, upstreamPath),
+    method: 'GET', headers, agent: false });
   let tunnel: Duplex | undefined;
+  let onTunnelClosed: (() => void) | undefined;
   function close() {
+    onTunnelClosed?.();
     session.signal.removeEventListener('abort', close);
     upstream.destroy();
     tunnel?.destroy();
@@ -642,6 +881,7 @@ export function proxyWebSocketUpgrade(
       return;
     }
     tunnel = peer;
+    onTunnelClosed = session.openWebSocket();
     peer.setTimeout(0);
     peer.once('close', close);
     peer.on('error', close);
