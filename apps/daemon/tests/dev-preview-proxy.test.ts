@@ -322,6 +322,7 @@ describe('live dev preview HTTP and upgrade routes', () => {
     app.use(express.json());
     let daemonPort = 0;
     let denyReads = false;
+    let denyDaemonAccess = false;
     const authorizeProjectRequest = vi.fn(async (req, res, _projectId, options) => {
       if (denyReads && options.mode === 'read') { res.status(403).json({ error: 'denied' }); return false; }
       if (req.get('x-od-workspace-id')) return false;
@@ -330,6 +331,7 @@ describe('live dev preview HTTP and upgrade routes', () => {
     const deps = {
       devPreviewProxy: service, getProjectDir: (id: string) => id === projectId ? projectDir : null,
       getDaemonPort: () => daemonPort, authorizeProjectRequest,
+      hasDaemonApiAccess: () => !denyDaemonAccess,
     };
     registerDevPreviewRoutes(app, { ...deps, applyPreviewBridge: (html, _mime, req) => req.query.odPreviewBridge === '1'
       ? rewriteProxiedDevPreviewHtml(html, base, { injectBridgeScript: '<script data-bridge></script>' }) : html });
@@ -412,6 +414,12 @@ describe('live dev preview HTTP and upgrade routes', () => {
       upgradeHttp(denied, host, base + '_dioxus', origin);
       expect((await deniedHandshake).toString()).toContain('HTTP/1.1 403');
       denyReads = false;
+      denyDaemonAccess = true;
+      const unauthenticated = wsClient();
+      const unauthenticatedHandshake = readHandshake(unauthenticated);
+      upgradeHttp(unauthenticated, host, base + '_dioxus', origin);
+      expect((await unauthenticatedHandshake).toString()).toContain('HTTP/1.1 403');
+      denyDaemonAccess = false;
 
       const client = wsClient();
       const echoed = readSocket(client, (data) => {

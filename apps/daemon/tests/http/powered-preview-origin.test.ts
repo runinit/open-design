@@ -42,6 +42,16 @@ describe('project powered preview origins', () => {
   );
 
   it.each([
+    'index.html',
+    'assets/nested/app_bg.wasm',
+  ])('permits same-project Dioxus sandbox preview GET %s', (asset) => {
+    expect(projectPoweredPreviewOriginDecision({
+      ...request,
+      path: `/api/projects/project-a/dioxus-sandbox/preview/${asset}`,
+    }, port)).toBe('allow');
+  });
+
+  it.each([
     { method: 'POST', path },
     { method: 'OPTIONS', path },
     { method: 'GET', path: '/api/projects/project-b/powered/index.html' },
@@ -53,6 +63,12 @@ describe('project powered preview origins', () => {
     { method: 'POST', path: '/api/projects/project-a/dev-preview/stop' },
     { method: 'HEAD', path: '/api/projects/project-a/dev-preview/app/' },
     { method: 'POST', path: '/api/projects/project-a/dev-preview/app/' },
+    { method: 'GET', path: '/api/projects/project-b/dioxus-sandbox/preview/index.html' },
+    { method: 'HEAD', path: '/api/projects/project-a/dioxus-sandbox/preview/index.html' },
+    { method: 'GET', path: '/api/projects/project-a/dioxus-sandbox/preview/' },
+    { method: 'GET', path: '/api/projects/project-a/dioxus-sandbox/build' },
+    { method: 'POST', path: '/api/projects/project-a/dioxus-sandbox/build' },
+    { method: 'GET', path: '/api/dioxus-sandbox/status' },
     { method: 'GET', path: '/api/projects' },
     { method: 'GET', path: '/api/health' },
     { method: 'GET', path: '/api/live-artifacts/artifact/preview' },

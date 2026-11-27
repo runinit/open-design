@@ -19,6 +19,8 @@ export interface DevPreviewUpgradeHandlerDeps {
   getProjectDir: (projectId: string) => string | null;
   getDaemonPort: () => number | null | undefined;
   authorizeProjectRequest: AuthorizeProjectRequest;
+  /** Upgrades bypass Express, including the daemon-wide API token middleware. */
+  hasDaemonApiAccess?: (req: IncomingMessage) => boolean;
 }
 
 export interface RegisterDevPreviewRoutesDeps extends DevPreviewUpgradeHandlerDeps {
@@ -66,9 +68,10 @@ export function registerDevPreviewRoutes(app: Express, deps: RegisterDevPreviewR
   app.post<{ id: string }>(ROOT + '/start', async (req, res) => {
     if (previewDecision(req, req.path, deps) === 'reject') return rejectPreviewOrigin(res);
     const projectId = req.params.id;
+    if (!await authorizeProjectRequest(req, res, projectId, { mode: 'write', capability: 'writeFiles' })) return;
+    // Re-read after the async gate: project deletion may have already queued its stop.
     const projectDir = getProjectDir(projectId);
     if (projectDir === null) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
-    if (!await authorizeProjectRequest(req, res, projectId, { mode: 'write', capability: 'writeFiles' })) return;
     const body: unknown = req.body === undefined ? {} : req.body;
     if (!body || typeof body !== 'object' || Array.isArray(body) ||
       Object.keys(body).some((key) => key !== 'template' && key !== 'idleTimeoutMs')) {
@@ -158,6 +161,7 @@ export function createDevPreviewUpgradeHandler(deps: DevPreviewUpgradeHandlerDep
     socket.on('error', () => socket.destroy());
     const target = parseAppRequest(req.url ?? '');
     if (!target) return rejectUpgrade(socket, 404);
+    if (deps.hasDaemonApiAccess && !deps.hasDaemonApiAccess(req)) return rejectUpgrade(socket, 403);
     socket.pause();
     void Promise.resolve().then(async () => {
       if (previewDecision(req, target.path, deps) !== 'allow') return rejectUpgrade(socket, 403);
