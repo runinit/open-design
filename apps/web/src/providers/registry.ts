@@ -1288,8 +1288,22 @@ export async function importGitHubDesignSystem(
 export async function importShadcnDesignSystem(
   input: ImportShadcnDesignSystemRequest,
 ): Promise<ImportShadcnDesignSystemResponse | { error: SkillImportError }> {
+  return importRegistryDesignSystem('shadcn', input);
+}
+
+// Both daemon registry-import routes expose the same request/response shape.
+export async function importRustUiDesignSystem(
+  input: ImportShadcnDesignSystemRequest,
+): Promise<ImportShadcnDesignSystemResponse | { error: SkillImportError }> {
+  return importRegistryDesignSystem('rust-ui', input);
+}
+
+async function importRegistryDesignSystem(
+  source: 'shadcn' | 'rust-ui',
+  input: ImportShadcnDesignSystemRequest,
+): Promise<ImportShadcnDesignSystemResponse | { error: SkillImportError }> {
   try {
-    const resp = await fetch('/api/design-systems/import/shadcn', {
+    const resp = await fetch(`/api/design-systems/import/${source}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),

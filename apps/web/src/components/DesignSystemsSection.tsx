@@ -1,4 +1,4 @@
-import { Dialog, DialogFooter, DialogTitle } from '@open-design/components';
+import { Button, Dialog, DialogFooter, DialogTitle } from '@open-design/components';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Dispatch, FormEvent, SetStateAction } from 'react';
 import { useT } from '../i18n';
@@ -7,6 +7,7 @@ import {
   fetchDesignSystems,
   importGitHubDesignSystem,
   importLocalDesignSystem,
+  importRustUiDesignSystem,
   importShadcnDesignSystem,
   updateDesignSystemDraft,
 } from '../providers/registry';
@@ -64,7 +65,15 @@ export function DesignSystemsSection({
   // moved on cannot clobber a newer session's modal state.
   const renameSessionRef = useRef(0);
   const [importPath, setImportPath] = useState('');
-  const [importSource, setImportSource] = useState<'local' | 'github' | 'shadcn'>('local');
+  const [importSource, setImportSource] = useState<'local' | 'github' | 'shadcn' | 'rust-ui'>('local');
+  const importCopy = {
+    local: ['settings.designSystemsProjectPath', '/path/to/project', 'settings.designSystemsImportProject'],
+    github: ['settings.designSystemsGithubUrl', 'https://github.com/owner/repo', 'settings.designSystemsImportGithub'],
+    shadcn: ['settings.designSystemsShadcnReference', 'shadcn/ui/theme-zinc', 'settings.designSystemsImportShadcn'],
+    'rust-ui': ['settings.designSystemsRustUiReference', 'rust-ui:button / DioxusLabs/components/button', 'settings.designSystemsImportRustUi'],
+  } as const;
+  const [importLabel, importPlaceholder, importSubmit] = importCopy[importSource];
+  const importReferenceId = useId();
   const [packageImportMode, setPackageImportMode] = useState<'normalized' | 'hybrid' | 'verbatim'>('hybrid');
   const [craftApplies, setCraftApplies] = useState<string[]>([]);
   const [addOpen, setAddOpen] = useState(false);
@@ -250,7 +259,9 @@ export function DesignSystemsSection({
         ? await importGitHubDesignSystem({ githubUrl: importTarget, ...importOptions })
         : importSource === 'shadcn'
           ? await importShadcnDesignSystem({ reference: importTarget, ...importOptions })
-          : await importLocalDesignSystem({ baseDir: importTarget, ...importOptions });
+          : importSource === 'rust-ui'
+            ? await importRustUiDesignSystem({ reference: importTarget, ...importOptions })
+            : await importLocalDesignSystem({ baseDir: importTarget, ...importOptions });
     setImporting(false);
     if ('error' in result) {
       setImportError(result.error.message);
@@ -332,37 +343,42 @@ export function DesignSystemsSection({
                 <span className="library-import-option-label">
                   {t('settings.designSystemsSource')}
                 </span>
-                <div className="seg-control library-import-source-control">
-                  <button
-                    type="button"
-                    className={importSource === 'local' ? 'active' : ''}
+                <div
+                  role="group"
+                  aria-label={t('settings.designSystemsSource')}
+                  style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--spacing-4, 4px)' }}
+                >
+                  <div className="seg-control library-import-source-control">
+                    {([
+                      ['local', 'settings.designSystemsSourceLocal'],
+                      ['github', 'settings.designSystemsSourceGithub'],
+                      ['shadcn', 'settings.designSystemsSourceShadcn'],
+                    ] as const).map(([source, label]) => (
+                      <button
+                        key={source}
+                        type="button"
+                        className={importSource === source ? 'active' : ''}
+                        aria-pressed={importSource === source}
+                        onClick={() => {
+                          setImportSource(source);
+                          clearImportFeedback();
+                        }}
+                      >
+                        {t(label)}
+                      </button>
+                    ))}
+                  </div>
+                  <Button
+                    size="sm"
+                    variant={importSource === 'rust-ui' ? 'secondary' : 'ghost'}
+                    aria-pressed={importSource === 'rust-ui'}
                     onClick={() => {
-                      setImportSource('local');
+                      setImportSource('rust-ui');
                       clearImportFeedback();
                     }}
                   >
-                    {t('settings.designSystemsSourceLocal')}
-                  </button>
-                  <button
-                    type="button"
-                    className={importSource === 'github' ? 'active' : ''}
-                    onClick={() => {
-                      setImportSource('github');
-                      clearImportFeedback();
-                    }}
-                  >
-                    {t('settings.designSystemsSourceGithub')}
-                  </button>
-                  <button
-                    type="button"
-                    className={importSource === 'shadcn' ? 'active' : ''}
-                    onClick={() => {
-                      setImportSource('shadcn');
-                      clearImportFeedback();
-                    }}
-                  >
-                    {t('settings.designSystemsSourceShadcn')}
-                  </button>
+                    rust-ui
+                  </Button>
                 </div>
               </div>
               <div className="library-import-row">
@@ -425,24 +441,17 @@ export function DesignSystemsSection({
                 </div>
               </div>
               <div className="library-import-row">
-                <span className="library-import-option-label">
-                  {importSource === 'github'
-                    ? t('settings.designSystemsGithubUrl')
-                    : importSource === 'shadcn'
-                      ? t('settings.designSystemsShadcnReference')
-                      : t('settings.designSystemsProjectPath')}
-                </span>
+                <label htmlFor={importReferenceId} className="library-import-option-label"
+                  style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
+                >
+                  {t(importLabel)}
+                </label>
                 <div className="library-install-row">
                   <input
                     type="text"
                     className="library-import-input"
-                    placeholder={
-                      importSource === 'github'
-                        ? 'https://github.com/owner/repo'
-                        : importSource === 'shadcn'
-                          ? 'shadcn/ui/theme-zinc'
-                          : '/path/to/project'
-                    }
+                    id={importReferenceId}
+                    placeholder={importPlaceholder}
                     value={importPath}
                     onChange={(e) => {
                       setImportPath(e.target.value);
@@ -454,13 +463,7 @@ export function DesignSystemsSection({
                     className="library-install-submit"
                     disabled={importing || importPath.trim().length === 0}
                   >
-                    {importing
-                      ? t('settings.libraryLoading')
-                      : importSource === 'github'
-                        ? t('settings.designSystemsImportGithub')
-                        : importSource === 'shadcn'
-                          ? t('settings.designSystemsImportShadcn')
-                          : t('settings.designSystemsImportProject')}
+                    {t(importing ? 'settings.libraryLoading' : importSubmit)}
                   </button>
                 </div>
               </div>
