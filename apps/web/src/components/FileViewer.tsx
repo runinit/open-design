@@ -448,9 +448,9 @@ const HTML_PREVIEW_SANDBOX = 'allow-scripts allow-forms allow-downloads';
 // `allow` list delegates the permissions a GPU/compute artifact typically
 // wants, including `cross-origin-isolated` so the isolated document keeps
 // SharedArrayBuffer.
-const POWERED_PREVIEW_SANDBOX =
+export const POWERED_PREVIEW_SANDBOX =
   'allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals allow-pointer-lock';
-const POWERED_PREVIEW_ALLOW =
+export const POWERED_PREVIEW_ALLOW =
   'accelerometer; autoplay; camera; cross-origin-isolated; fullscreen; gamepad; gyroscope; microphone; xr-spatial-tracking';
 const BASE_PREVIEW_BRIDGE_QUERY = 'odPreviewBridge=scroll&odPreviewBridge=selection&odPreviewBridge=snapshot&odPreviewBridge=observability';
 const HTML_PASSIVE_PREVIEW_FULL_TEXT_LIMIT = 2 * 1024 * 1024;
@@ -2041,7 +2041,13 @@ export const FileViewer = memo(function FileViewer({
     );
   }
   if (rendererMatch?.renderer.id === 'dioxus-component') {
-    return <DioxusComponentViewer projectId={projectId} file={file} />;
+    return (
+      <DioxusComponentViewer
+        key={JSON.stringify([projectId, file.name, workspaceIdentityCacheKey(projectCollabContext.workspaceContext)])}
+        projectId={projectId}
+        file={file}
+      />
+    );
   }
   if (rendererMatch?.renderer.id === 'react-component') {
     return (
@@ -7147,7 +7153,8 @@ function ReactComponentViewer({
 type DioxusBuildState =
   | { status: 'idle' }
   | { status: 'building' }
-  | { status: 'ready'; previewUrl: string; frameUrl: string | null }
+  | { status: 'ready'; frameUrl: string }
+  | { status: 'unsupported' }
   | { status: 'error'; message: string; logs: string };
 
 // Minimal `dioxus-component` viewer (mirrors the `react-component` Preview/
@@ -7157,7 +7164,7 @@ type DioxusBuildState =
 // surface the daemon's message and logs instead of a blank pane. The frame
 // loads from the project's powered preview origin (the only origin where the
 // daemon lets the WASM bundle execute), and a successful build is cached per
-// file version so switching tabs does not recompile; Reload forces a rebuild.
+// file version so switching tabs does not recompile; local Reload forces a rebuild.
 function DioxusComponentViewer({
   projectId,
   file,
@@ -7196,7 +7203,7 @@ function DioxusComponentViewer({
     consumedBuildKey.current = buildKey;
     const showReady = async (previewUrl: string) => {
       const frameUrl = await resolveDioxusPreviewFrameUrl(projectId, previewUrl);
-      if (!cancelled && !controller.signal.aborted) setBuild({ status: 'ready', previewUrl, frameUrl });
+      if (!cancelled) setBuild(frameUrl ? { status: 'ready', frameUrl } : { status: 'unsupported' });
     };
     const cached = forceRebuild ? undefined : getCachedDioxusPreview(cacheKey);
     if (cached) {
@@ -7209,17 +7216,49 @@ function DioxusComponentViewer({
     setBuild({ status: 'building' });
     void (async () => {
       try {
-        const headers: Record<string, string> = { 'content-type': 'application/json' };
-        if (workspaceContext) Object.assign(headers, workspaceProjectHeaders(workspaceContext));
+        const root = `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox`;
+        const headers = workspaceContext ? workspaceProjectHeaders(workspaceContext) : undefined;
+        const latest = async (): Promise<string | null> => {
+          try {
+            const resp = await fetch(`${root}/latest`, { headers, signal: controller.signal, cache: 'no-store' });
+            if (!resp.ok) return null;
+            const body = await resp.json();
+            return body?.available === true && typeof body.previewUrl === 'string'
+              && body.previewUrl.startsWith(`${root}/preview/`) ? body.previewUrl : null;
+          } catch {
+            // Older daemons and unavailable caches still support building.
+            return null;
+          }
+        };
+        const { protocol, hostname } = window.location;
+        const remote = (protocol === 'http:' || protocol === 'https:')
+          && !['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+        const latestUrl = remote || !forceRebuild ? await latest() : null;
+        if (cancelled) return;
+        if (remote) {
+          if (latestUrl) await showReady(latestUrl);
+          else setBuild({ status: 'unsupported' });
+          return;
+        }
+        // The daemon cache is project-wide, not tied to this file version.
+        // Only use it as a fallback when this client cannot build.
         const resp = await fetch(
-          `/api/projects/${encodeURIComponent(projectId)}/dioxus-sandbox/build`,
+          `${root}/build`,
           {
             method: 'POST',
-            headers,
+            headers: { ...headers, 'content-type': 'application/json' },
             body: JSON.stringify({ entry: file.name }),
             signal: controller.signal,
           },
         );
+        if (resp.status === 403) {
+          const fallback = latestUrl ?? await latest();
+          if (cancelled) return;
+          if (fallback) {
+            await showReady(fallback);
+            return;
+          }
+        }
         const body = await resp.json().catch(() => null);
         if (cancelled || controller.signal.aborted) return;
         if (!resp.ok || !body || body.ok !== true || typeof body.previewUrl !== 'string') {
@@ -7293,14 +7332,16 @@ function DioxusComponentViewer({
           <iframe
             data-testid="dioxus-component-preview-frame"
             title={file.name}
-            // Powered origin: the daemon lifts its CSP sandbox there so the
-            // WASM bundle runs. Without one (remote/unsupported), fall back
-            // to the inert same-origin URL rather than a broken frame.
-            sandbox={build.frameUrl ? POWERED_PREVIEW_SANDBOX : HTML_PREVIEW_SANDBOX}
-            allow={build.frameUrl ? POWERED_PREVIEW_ALLOW : undefined}
-            src={workspaceResourceUrl(build.frameUrl ?? build.previewUrl, workspaceContext)}
+            sandbox={POWERED_PREVIEW_SANDBOX}
+            allow={POWERED_PREVIEW_ALLOW}
+            src={workspaceResourceUrl(build.frameUrl, workspaceContext)}
             style={{ width: '100%', height: '100%', border: 0 }}
           />
+        ) : build.status === 'unsupported' ? (
+          <div className="viewer-empty" style={{ color: 'var(--text-muted)', textAlign: 'center', padding: 16 }}>
+            <p role="status">{t('rustPreview.poweredOriginRequired')}</p>
+            <Button onClick={() => setMode('source')}>{t('rustPreview.viewSource')}</Button>
+          </div>
         ) : build.status === 'error' ? (
           <div className="viewer-empty">
             <p>{build.message}</p>

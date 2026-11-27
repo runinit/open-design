@@ -72,6 +72,7 @@ const OFFICIAL_PRESET_DOMAINS: Record<string, string> = {
   resend: 'resend.com',
   revolut: 'revolut.com',
   runwayml: 'runwayml.com',
+  'rust-ui': 'rust-ui.com',
   sanity: 'sanity.io',
   sentry: 'sentry.io',
   shadcn: 'ui.shadcn.com',

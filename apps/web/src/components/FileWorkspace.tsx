@@ -144,6 +144,7 @@ import { TabLauncherMenu } from './workspace/TabLauncherMenu';
 import { buildLauncherActions, type LauncherContext } from './workspace/tab-launcher';
 import { SideChatTab, type ActiveConversationChatState } from './workspace/SideChatTab';
 import { TerminalViewer } from './workspace/TerminalViewer';
+import { RustPreviewPanel } from './workspace/RustPreviewPanel';
 import { CURATED_PLUGIN_IDS_BY_CHIP, curatedPluginPriority } from './plugins-home/curatedPriority';
 import {
   extractCategories,
@@ -1705,6 +1706,13 @@ export function FileWorkspace({
     () => files.filter((file) => !isLiveArtifactImplementationPath(file.name)),
     [files],
   );
+  const hasRustPreviewFiles = useMemo(
+    () => files.some((file) => /(?:^|\/)Cargo\.toml$|\.(?:rs|slint)$/i.test(file.name)),
+    [files],
+  );
+  const [rustPreviewOpen, setRustPreviewOpen] = useState(false);
+  useEffect(() => setRustPreviewOpen(false), [projectId]);
+  const showRustPreview = hasRustPreviewFiles && !initialMaterializationPending && !projectReadsHeld;
 
   // What the Design Files building preview shows while a run is in flight:
   // what the run is doing right now, and the steps behind it. Recomputed per
@@ -4283,6 +4291,11 @@ export function FileWorkspace({
         {/* Pinned to the right for project/file actions; the tab launcher sits
             next to the file tabs so its spatial relationship stays clear. */}
         <div className="ws-tabs-actions">
+          {showRustPreview ? (
+            <Button size="sm" variant="secondary" aria-haspopup="dialog" onClick={() => setRustPreviewOpen(true)}>
+              {t('rustPreview.title')}
+            </Button>
+          ) : null}
           {!initialMaterializationPending && fileActionsBefore ? (
             <div className="ws-tabs-file-actions-before">{fileActionsBefore}</div>
           ) : null}
@@ -4302,6 +4315,19 @@ export function FileWorkspace({
           />
         </div>
       </div>
+      {showRustPreview && rustPreviewOpen ? (
+        <RustPreviewPanel
+          key={JSON.stringify([projectId, workspaceIdentityCacheKey(workspaceContext)])}
+          projectId={projectId}
+          workspaceContext={workspaceContext}
+          viewerOnly={viewerOnly}
+          onClose={() => setRustPreviewOpen(false)}
+          onOpenTerminalTab={(sessionId) => {
+            setRustPreviewOpen(false);
+            openFile(`terminal:${sessionId}`, { forcePersist: true });
+          }}
+        />
+      ) : null}
       {!initialMaterializationPending && launcherOpen ? (
         <TabLauncherMenu
           anchor={launcherBtnRef.current}
