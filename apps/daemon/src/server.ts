@@ -920,7 +920,8 @@ import { composeRunTerminalHooks, createRunNoticeLog } from './runtimes/run-noti
 import { registerStrategyRolloutRoutes } from './routes/strategy-rollout.js';
 import { registerTerminalRoutes } from './routes/terminal.js';
 import {
-  createDevPreviewUpgradeHandler, registerDevPreviewRoutes, rejectUnclaimedUpgrade, skipDevPreviewAppBodies,
+  createDevPreviewUpgradeHandler, hasDevPreviewRefererScope, registerDevPreviewRoutes, rejectUnclaimedUpgrade,
+  skipDevPreviewAppBodies,
 } from './routes/dev-preview.js';
 import { hasValidPreviewPathScope } from './http/preview-path-scope.js';
 import { registerDioxusSandboxRoutes } from './routes/dioxus-sandbox.js';
@@ -3321,6 +3322,8 @@ export async function startServer({
   // reach the dev server byte-for-byte; the route streams them, bounded.
   app.use(skipDevPreviewAppBodies(express.json({ limit: '4mb', verify: captureJsonBodySize })));
   const projectPreviewScopes = createProjectPreviewScopeRegistry();
+  const devPreviewProxy = createDevPreviewProxyService({ runtimeDataDir: RUNTIME_DATA_DIR });
+  const devPreviewScopeDeps = { devPreviewProxy, getDaemonPort: () => resolvedPort };
 
   // Plan §3.K1 — API-token middleware.
   //
@@ -3346,10 +3349,13 @@ export async function startServer({
     ]);
     app.use('/api', (req, res, next) => {
       if (openProbePaths.has(req.path)) return next();
-      // Path-scoped team previews (Dioxus sandbox bundles, live dev preview
-      // app requests) carry a server-minted, project-bound opaque token in
-      // the path; the route re-verifies the scope and the project read gate.
-      if ((req.method === 'GET' || req.method === 'POST') && hasValidPreviewPathScope('/api' + req.path)) {
+      // Team previews carry a server-minted, project-bound token in the path,
+      // or in the same-origin Referer for absolute live-preview asset URLs.
+      // The preview route re-verifies the scope and project read access.
+      if ((req.method === 'GET' || req.method === 'POST') && (
+        hasValidPreviewPathScope('/api' + req.path) ||
+        hasDevPreviewRefererScope(req, devPreviewScopeDeps)
+      )) {
         return next();
       }
       if (req.method === 'GET') {
@@ -8598,7 +8604,6 @@ export async function startServer({
   // Interactive Terminal sessions (node-pty). In-memory, process-local, and
   // killed on daemon shutdown — see shutdownDaemonRuns below.
   const terminalService = createTerminalService();
-  const devPreviewProxy = createDevPreviewProxyService({ runtimeDataDir: RUNTIME_DATA_DIR });
   const browserSessionService = createBrowserSessionService();
 
   // Tracks runs whose finalized assistant message has already been forwarded
@@ -9647,12 +9652,11 @@ export async function startServer({
     authorizeProjectRequest,
   });
   const devPreviewDeps = {
-    devPreviewProxy,
+    ...devPreviewScopeDeps,
     getProjectDir(projectId: string): string | null {
       const project = getProject(db, projectId);
       return project ? resolveProjectDir(pathDeps.PROJECTS_DIR, project.id, project.metadata) : null;
     },
-    getDaemonPort: () => resolvedPort,
     authorizeProjectRequest,
   };
   registerDevPreviewRoutes(app, {
@@ -9737,6 +9741,7 @@ export async function startServer({
     paths: pathDeps,
     verifyWorkspaceReadAuthority,
     verifyWorkspaceRequestAuthority,
+    getDevPreviewActivePorts: () => devPreviewProxy.activePorts(),
     teamResources: collab.teamResources,
     resources: {
       listAllSkills,

@@ -10,9 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import type {
-  DevPreviewStatusResponse, DioxusSandboxBuildResponse, DioxusSandboxStatusResponse, ProjectFileResponse,
+  DevPreviewStatusResponse, DioxusSandboxBuildResponse, DioxusSandboxLatestResponse,
+  DioxusSandboxStatusResponse, ProjectFileResponse,
 } from '@open-design/contracts';
 import { projectPoweredPreviewHostname } from '../src/http/powered-preview-origin.js';
+import { PREVIEW_PATH_SCOPE_TTL_MS } from '../src/http/preview-path-scope.js';
+import { isLoopbackPeerAddress } from '../src/http/local-daemon-request.js';
 import type { StartServerResult } from '../src/server.js';
 
 const ptySpawn = vi.hoisted(() => vi.fn(() => {
@@ -86,6 +89,10 @@ vi.mock('../src/routes/telemetry.js', async (importOriginal) => {
   };
 });
 vi.mock('node-pty', () => ({ spawn: ptySpawn }));
+vi.mock('../src/http/local-daemon-request.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/http/local-daemon-request.js')>();
+  return { ...actual, isLoopbackPeerAddress: vi.fn(actual.isLoopbackPeerAddress) };
+});
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
@@ -116,13 +123,13 @@ async function expectJson<T = unknown>(response: Response, status = 200): Promis
   return body as T;
 }
 
-function requestOnPreviewHost(daemonUrl: string, projectId: string, pathname: string, method = 'GET', origin?: string) {
+function requestOnPreviewHost(daemonUrl: string, projectId: string, pathname: string, method = 'GET', origin?: string, referer?: string) {
   const host = `${projectPoweredPreviewHostname(projectId)}:${new URL(daemonUrl).port}`;
   // Connect to loopback but send the reserved hostname, without relying on DNS
   // or letting the HTTP client normalize away the Host header being tested.
   return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; bytes: Buffer }>((resolve, reject) => {
     const req = request(daemonUrl + pathname, {
-      method, headers: { Host: host, ...(origin ? { Origin: origin } : {}) },
+      method, headers: { Host: host, ...(origin ? { Origin: origin } : {}), ...(referer ? { Referer: referer } : {}) },
       signal: AbortSignal.timeout(timeoutMs),
     }, async (res) => {
       try {
@@ -159,6 +166,9 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
   vi.stubEnv('OD_DATA_DIR', runtimeDataDir);
   vi.stubEnv('OD_WORKSPACE_CONTEXT_SOURCE', undefined);
   vi.stubEnv('OD_ENABLE_NATIVE_RUST_SNAPSHOT', undefined);
+  vi.stubEnv('OD_DIOXUS_OS_SANDBOX', 'none'); // Keep the fake compiler independent of host sandbox availability.
+  vi.stubEnv('OD_API_TOKEN', 'phase3-studio-test-token');
+  vi.stubEnv('OD_DISABLE_API_AUTH', undefined);
   vi.stubEnv('PATH', [toolchain, process.env.PATH ?? ''].join(path.delimiter));
   let daemon: StartServerResult | undefined;
   let client: Socket | undefined;
@@ -200,8 +210,8 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     const app = live + '/app/';
     const previewHost = `${projectPoweredPreviewHostname(studioId)}:${new URL(url).port}`;
     const previewOrigin = 'http://' + previewHost;
-    const preview = (endpoint: string, method?: string) =>
-      requestOnPreviewHost(url, studioId, endpoint, method, previewOrigin);
+    const preview = (endpoint: string, method?: string, referer?: string) =>
+      requestOnPreviewHost(url, studioId, endpoint, method, previewOrigin, referer);
     const liveStatus = async (endpoint = live) =>
       expectJson<DevPreviewStatusResponse>(await call(endpoint + '/status'));
     const startLive = async (endpoint = live) => {
@@ -238,6 +248,38 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     expect(await preview(app + 'wasm/app_bg.wasm')).toMatchObject({
       status: 200, headers: { 'content-type': 'application/wasm' }, bytes: wasm,
     });
+
+    const navigation = await preview(app + '?workspaceId=studio-team&workspaceMemberId=studio-member');
+    expect(navigation.status).toBe(307);
+    const scopedPath = navigation.headers.location ?? '';
+    expect(scopedPath.startsWith(app)).toBe(true);
+    expect(scopedPath.slice(app.length)).toMatch(/^s-[A-Za-z0-9_-]{43}\/$/);
+    const referer = previewOrigin + scopedPath;
+    // Exercise the daemon API-token gate without binding an externally reachable listener.
+    const peerCheck = vi.mocked(isLoopbackPeerAddress).mockReturnValue(false);
+    try {
+      const asset = app + 'wasm/app_bg.wasm';
+      expect((await preview(asset)).status).toBe(401);
+      expect((await preview(scopedPath)).status).toBe(200);
+      expect(await preview(asset, 'GET', referer)).toMatchObject({ status: 200, bytes: wasm });
+      const inheritedHtml = await preview(app, 'GET', referer);
+      expect(inheritedHtml.status).toBe(200);
+      expect(inheritedHtml.bytes.toString()).toContain('href="' + scopedPath + 'wasm/app_bg.wasm"');
+      expect((await preview(asset, 'GET', 'http://foreign.localhost:' + new URL(url).port + scopedPath)).status).toBe(401);
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now + PREVIEW_PATH_SCOPE_TTL_MS);
+      try {
+        expect((await preview(asset, 'GET', referer)).status).toBe(401);
+      } finally {
+        clock.mockRestore();
+      }
+    } finally {
+      peerCheck.mockReset();
+    }
+    expect(await expectJson(await post('/api/design-systems/import/rust-ui', {
+      reference: `http://127.0.0.1:${port}/fixture.json`,
+    }), 400)).toMatchObject({ error: { code: 'BAD_REQUEST', message: expect.stringContaining('daemon loopback port') } });
+
     // F6: the daemon answers any upgrade no route claims with a prompt 404.
     expect((await upgrade(url, new URL(url).host, '/unrelated-upgrade')).status).toBe(404);
     expect((await upgrade(url, previewHost, '/api/projects/other/dev-preview/app/_dioxus')).status).toBe(403);
@@ -264,13 +306,16 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     await expectUpstreamStopped(deletedPort);
 
     const statusPath = '/api/dioxus-sandbox/status';
-    const { sandboxDir } = await expectJson<DioxusSandboxStatusResponse>(await call(statusPath));
+    const { sandboxDir, osSandbox } = await expectJson<DioxusSandboxStatusResponse>(await call(statusPath));
+    expect(osSandbox).toBe('none');
     expect(sandboxDir).toBe(path.join(runtimeDataDir, 'cache', 'dioxus-sandbox'));
     const manifest = { kind: 'dioxus-component', renderer: 'dioxus-component', exports: ['rs', 'html', 'zip'] };
     const entry = 'Card.rs';
     const stored = await writeProjectFile(studio, entry, 'rsx! { p { "Phase 3 card" } }', manifest);
     expect(stored.file.artifactManifest).toMatchObject({ ...manifest, entry });
     const buildPath = studio + '/dioxus-sandbox/build';
+    const latestPath = studio + '/dioxus-sandbox/latest';
+    expect(await expectJson<DioxusSandboxLatestResponse>(await call(latestPath))).toEqual({ available: false });
     expect((await preview(buildPath, 'POST')).status).toBe(403);
     const spawnCount = toolSpawns.mock.calls.length;
     expect(await expectJson(await post(buildPath, { sourceRs: 'rsx! { p { include_str!("fixture.txt") } }' }), 422))
@@ -280,6 +325,9 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     const index = built.previewUrl;
     expect(built.bundleId).toBeTruthy();
     expect(index).toBe(studio + '/dioxus-sandbox/preview/' + built.bundleId + '/index.html');
+    expect(await expectJson<DioxusSandboxLatestResponse>(await call(latestPath))).toEqual({
+      available: true, bundleId: built.bundleId, previewUrl: index,
+    });
     expect(await expectJson(await call(statusPath))).toMatchObject({ initialized: true, building: false, toolchains: { dx: true, cargo: true } });
     const cargo = path.join(sandboxDir, 'Cargo.toml');
     const warmMtime = (await stat(cargo)).mtimeMs;

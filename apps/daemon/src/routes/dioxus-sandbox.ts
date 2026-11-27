@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Express, Response } from 'express';
-import type { DioxusSandboxBuildRequest, DioxusSandboxBuildResponse } from '@open-design/contracts';
+import type { DioxusSandboxBuildRequest, DioxusSandboxBuildResponse, DioxusSandboxLatestResponse } from '@open-design/contracts';
 import { pathContains } from '@open-design/platform';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
 import {
@@ -130,10 +130,12 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
       ]).catch(() => []);
       if (realSandbox && realBundle && index?.isFile() && pathContains(realSandbox, realBundle)) {
         const bundleId = path.basename(bundle);
-        return res.json({ available: true, bundleId, previewUrl: pinnedBundleUrl(projectId, bundleId) });
+        return res.json({
+          available: true, bundleId, previewUrl: pinnedBundleUrl(projectId, bundleId),
+        } satisfies DioxusSandboxLatestResponse);
       }
     }
-    return res.json({ available: false });
+    return res.json({ available: false } satisfies DioxusSandboxLatestResponse);
   });
 
   // This is a local toolchain action, not permission for a remote workspace

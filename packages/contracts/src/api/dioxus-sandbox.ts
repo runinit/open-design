@@ -1,7 +1,7 @@
 /**
  * Dioxus component sandbox contracts.
  *
- * Single source of truth for the daemon's Dioxus sandbox build/status/preview
+ * Single source of truth for the daemon's Dioxus sandbox build/status/latest
  * HTTP surface and the web `dioxus-component` viewer that drives it.
  * Web stays presentation-only: it POSTs a build and renders the returned
  * `previewUrl` in an iframe, never touching Cargo or the filesystem.
@@ -20,12 +20,19 @@ export interface DioxusSandboxToolchains {
   cargo: boolean;
 }
 
+export type DioxusOsSandbox = 'bwrap' | 'sandbox-exec' | 'none';
+
 export interface DioxusSandboxStatusResponse {
   sandboxDir: string;
   initialized: boolean;
   toolchains: DioxusSandboxToolchains;
   building: boolean;
+  osSandbox: DioxusOsSandbox;
 }
+
+export type DioxusSandboxLatestResponse =
+  | { available: false }
+  | { available: true; bundleId: string; previewUrl: string };
 
 export interface DioxusSandboxBuildRequest {
   /** Project-relative `.rs` entry resolved through the project file resolver. */

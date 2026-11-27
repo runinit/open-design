@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import type { DioxusSandboxBuildErrorCode, DioxusSandboxStatusResponse } from '@open-design/contracts';
+import type { DioxusOsSandbox, DioxusSandboxBuildErrorCode, DioxusSandboxStatusResponse } from '@open-design/contracts';
 import {
   captureProcessSnapshot, isProcessAlive, isProcessGroupAlive, pathContains, readProcessIdentities,
   selectOwnedProcessTree, stopProcesses, terminateProcessGroup,
@@ -49,8 +49,8 @@ export type DioxusSandboxBuildResult = { durationMs: number; diagnostics: string
   | { ok: false; code: DioxusSandboxBuildError; message: string }
 );
 
-export type DioxusOsSandbox = 'bwrap' | 'sandbox-exec' | 'none';
-export type DioxusSandboxStatus = DioxusSandboxStatusResponse & { osSandbox: DioxusOsSandbox };
+export type { DioxusOsSandbox } from '@open-design/contracts';
+export type DioxusSandboxStatus = DioxusSandboxStatusResponse;
 
 interface SandboxQueue {
   tail: Promise<void>;

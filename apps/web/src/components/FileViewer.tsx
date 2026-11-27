@@ -47,6 +47,7 @@ import {
   type CollabCloudMemberDirectoryEntry,
   type CollabMemberRole,
   type AgentInfo,
+  type DioxusSandboxLatestResponse,
   type ProjectFileVersion,
   type ProjectFilePublicShareResponse,
   type SocialShareRequest,
@@ -7222,7 +7223,7 @@ function DioxusComponentViewer({
           try {
             const resp = await fetch(`${root}/latest`, { headers, signal: controller.signal, cache: 'no-store' });
             if (!resp.ok) return null;
-            const body = await resp.json();
+            const body: DioxusSandboxLatestResponse | null = await resp.json();
             return body?.available === true && typeof body.previewUrl === 'string'
               && body.previewUrl.startsWith(`${root}/preview/`) ? body.previewUrl : null;
           } catch {
