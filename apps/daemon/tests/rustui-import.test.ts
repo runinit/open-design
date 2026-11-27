@@ -238,6 +238,16 @@ describe('Rust UI design-system import', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['http://127.0.0.1:80/button.json', 80],
+    ['https://[::1]:443/button.json', 443],
+  ] as const)('blocks a registry on the daemon port after URL default-port normalization (%s)', async (url, port) => {
+    const fetchImpl = registry({});
+    await expect(importRustUiDesignSystemProject(url, root, output, { fetchImpl, forbiddenLoopbackPort: port }))
+      .rejects.toMatchObject({ ...BAD_REQUEST, message: expect.stringContaining('daemon loopback port') });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('fetches an explicitly selected loopback registry but does not follow redirects', async () => {
     const visited: string[] = [];
     const server = createServer((req, res) => {
@@ -264,9 +274,15 @@ describe('Rust UI design-system import', () => {
     const app = express();
     app.use(express.json());
     const registryFixture = vi.fn();
+    const daemonFixture = vi.fn();
     app.get('/registry-fixture.json', (_req, res) => {
+      daemonFixture();
+      res.json({ name: 'must-not-be-fetched' });
+    });
+    const registryServer = createServer((_req, res) => {
       registryFixture();
-      res.json({ name: 'button', cssVars: { light: { background: '#f1f2f3' } } });
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ name: 'button', cssVars: { light: { background: '#f1f2f3' } } }));
     });
     const dataDir = path.join(root, 'data');
     const db = openDatabase(path.join(root, 'projects'), { dataDir });
@@ -289,8 +305,18 @@ describe('Rust UI design-system import', () => {
 
     try {
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      await new Promise<void>((resolve) => registryServer.listen(0, '127.0.0.1', resolve));
       const daemonUrl = `http://127.0.0.1:${getPort()}`;
-      const reference = daemonUrl + '/registry-fixture.json';
+      const samePort = await fetch(daemonUrl + '/api/design-systems/import/rust-ui', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reference: daemonUrl + '/registry-fixture.json' }),
+      });
+      expect(samePort.status).toBe(400);
+      expect(await samePort.json()).toMatchObject({ code: 'BAD_REQUEST', message: expect.stringContaining('daemon loopback port') });
+      expect(daemonFixture).not.toHaveBeenCalled();
+      const registryPort = (registryServer.address() as { port: number }).port;
+      const reference = `http://127.0.0.1:${registryPort}/registry-fixture.json`;
       const blocked = await fetch(daemonUrl + '/api/design-systems/import/rust-ui', {
         method: 'POST',
         headers: { Origin: 'https://other.example', 'Content-Type': 'application/json' },
@@ -317,8 +343,12 @@ describe('Rust UI design-system import', () => {
       });
       expect(await readdir(path.join(dataDir, 'tmp', 'rustui-design-system-imports'))).toEqual([]);
     } finally {
-      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
-      closeDatabase();
+      try {
+        await Promise.all([server, registryServer].filter((entry) => entry.listening).map((entry) =>
+          new Promise<void>((resolve, reject) => entry.close((err) => err ? reject(err) : resolve()))));
+      } finally {
+        closeDatabase();
+      }
     }
   });
 

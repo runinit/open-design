@@ -1418,6 +1418,7 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
           ...(importMode ? { importMode } : {}),
           ...(craftApplies ? { craftApplies } : {}),
           reservedIds: reservedDesignSystemDirIds(before),
+          ...(isRustUi ? { forbiddenLoopbackPort: resolvedPortRef.current } : {}),
         },
       );
       await claimImportedDesignSystem(result.id, workspaceContext);

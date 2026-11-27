@@ -5,12 +5,6 @@
  * HTTP surface and the web `dioxus-component` viewer that drives it.
  * Web stays presentation-only: it POSTs a build and renders the returned
  * `previewUrl` in an iframe, never touching Cargo or the filesystem.
- *
- * NOTE (Wave 1 R2): this module is created here so Wave 2 R4 can re-export it
- * from `packages/contracts/src/index.ts` alongside `./api/rust-previews.js`.
- * Until then, daemon locals in `apps/daemon/src/dioxus-sandbox.ts` mirror
- * these shapes exactly (same names, same literals) so the R4 switch is a
- * pure import rewrite.
  */
 
 export type DioxusSandboxBuildErrorCode =

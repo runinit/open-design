@@ -3,7 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pathContains } from '@open-design/platform';
+import type { DioxusSandboxBuildErrorCode, DioxusSandboxStatusResponse } from '@open-design/contracts';
+import {
+  captureProcessSnapshot, isProcessAlive, isProcessGroupAlive, pathContains, readProcessIdentities,
+  selectOwnedProcessTree, stopProcesses, terminateProcessGroup,
+} from '@open-design/platform';
 
 const CRATE = 'od_dioxus_sandbox';
 const TEMPLATE = '# OpenDesign Dioxus sandbox template v1';
@@ -36,24 +40,14 @@ export interface DioxusSandboxBuildOptions extends DioxusSandboxOptions {
   spawnFn?: (bin: string, args: string[], options: SpawnOptions) => ChildProcess;
 }
 
-// Mirrors DioxusSandboxBuildErrorCode in
-// packages/contracts/src/api/dioxus-sandbox.ts (R4 re-exports that module
-// from the contracts index and switches these locals to imports).
-export type DioxusSandboxBuildError =
-  | 'TOOLCHAIN_MISSING' | 'BUILD_FAILED' | 'BUILD_TIMEOUT' | 'BUILD_CANCELLED' | 'OUTPUT_MISSING'
-  | 'UNSAFE_SOURCE';
+type DioxusSandboxBuildError = DioxusSandboxBuildErrorCode;
 
 export type DioxusSandboxBuildResult = { durationMs: number; diagnostics: string[]; logs: string } & (
   | { ok: true; outputDir: string; bundleId: string | null }
   | { ok: false; code: DioxusSandboxBuildError; message: string }
 );
 
-export interface DioxusSandboxStatus {
-  sandboxDir: string;
-  initialized: boolean;
-  toolchains: { dx: boolean; cargo: boolean };
-  building: boolean;
-}
+type DioxusSandboxStatus = DioxusSandboxStatusResponse;
 
 interface SandboxQueue {
   tail: Promise<void>;
@@ -300,7 +294,7 @@ export function stageDioxusArtifact(runtimeDataDir: string, input: DioxusArtifac
 /**
  * Daemon data directory contract: sandbox PID/PGID records live under
  * `<RUNTIME_DATA_DIR>/run/dioxus-sandbox` (removed on clean build exit).
- * Wave 2 calls `reapLeftoverDioxusSandboxProcesses(RUNTIME_DATA_DIR)` at
+ * The daemon calls `reapLeftoverDioxusSandboxProcesses(RUNTIME_DATA_DIR)` at
  * startup to clean up orphaned `dx`/`cargo` groups after a daemon crash.
  */
 export function resolveDioxusSandboxRunDir(runtimeDataDir: string): string {
@@ -312,34 +306,32 @@ interface DioxusSandboxBuildRecord {
   pid: number;
   /** Process-group leader when the child was spawned detached (POSIX). */
   pgid: number | null;
-  startedAt: number;
+  ownerPid: number;
+  startedAtMs: number;
 }
 
-async function writeBuildRecord(runDir: string, child: ChildProcess): Promise<string | null> {
-  if (!child.pid) return null;
-  const grouped = process.platform !== 'win32';
-  const record: DioxusSandboxBuildRecord = {
-    pid: child.pid,
-    pgid: grouped ? child.pid : null,
-    startedAt: Date.now(),
-  };
-  const file = path.join(runDir, `${child.pid}.json`);
+async function writeBuildRecord(runDir: string, pid: number, spawnedAtMs: number, spawnReturnedAtMs: number): Promise<string | null> {
   try {
-    await fs.mkdir(runDir, { recursive: true });
-    await fs.writeFile(file, JSON.stringify(record), { flag: 'wx' });
+    const pgid = process.platform === 'win32' ? null : pid;
+    const identity = (await readProcessIdentities([pid])).get(pid);
+    const toleranceMs = 2_000; // OS wall-clock start times may lag the spawn clock.
+    if (!identity || identity.startedAtMs === null || identity.ppid !== process.pid || identity.processGroupId !== pgid
+      || identity.startedAtMs < spawnedAtMs - identity.startedAtResolutionMs - toleranceMs
+      || identity.startedAtMs > spawnReturnedAtMs + toleranceMs) return null;
+    const record: DioxusSandboxBuildRecord = { pid, pgid, ownerPid: process.pid, startedAtMs: identity.startedAtMs };
+    const file = path.join(runDir, `${pid}.json`);
+    await fs.mkdir(runDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(file, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
     return file;
   } catch {
     return null;
   }
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+function removeBuildRecord(file: string): void {
+  void fs.rm(file, { force: true }).catch((error) => {
+    console.warn('[dioxus-sandbox] process record cleanup failed', error);
+  });
 }
 
 export interface ReapLeftoverDioxusSandboxResult {
@@ -349,74 +341,59 @@ export interface ReapLeftoverDioxusSandboxResult {
 
 /**
  * Kill orphaned sandbox compiler groups left behind by a crashed daemon and
- * remove their record files. Records belonging to the current daemon (mtime
- * at or after `daemonStartedAtMs`) are left alone so a late startup sweep
- * never kills a live build. Never throws: startup reconciliation must not
- * fail the daemon boot.
+ * remove their record files. A stale PID alone is not sufficient: only
+ * signal verified process identities whose daemon owner is no longer alive.
  */
 export async function reapLeftoverDioxusSandboxProcesses(
   runtimeDataDir: string,
   options: { daemonStartedAtMs?: number } = {},
 ): Promise<ReapLeftoverDioxusSandboxResult> {
   const result: ReapLeftoverDioxusSandboxResult = { reaped: 0, removed: 0 };
-  let runDir: string;
-  try {
-    runDir = resolveDioxusSandboxRunDir(runtimeDataDir);
-  } catch {
-    return result;
-  }
-  let entries: string[];
-  try {
-    entries = await fs.readdir(runDir);
-  } catch {
-    return result;
-  }
+  const runDir = resolveDioxusSandboxRunDir(runtimeDataDir);
+  const entries = await fs.readdir(runDir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const errors: unknown[] = [];
   const daemonStartedAtMs = options.daemonStartedAtMs;
   for (const entry of entries) {
-    if (!/^\d+\.json$/.test(entry)) continue;
-    const file = path.join(runDir, entry);
+    const { name } = entry;
+    if (!entry.isFile() || !/^\d+\.json$/.test(name)) continue;
+    const file = path.join(runDir, name);
     try {
       const stat = await fs.stat(file);
       if (!stat.isFile()) continue;
-      // A record this daemon wrote itself (or a concurrent owner wrote) is
-      // still live-managed; only sweep records that predate the daemon.
       if (daemonStartedAtMs !== undefined && stat.mtimeMs >= daemonStartedAtMs) continue;
-      const record = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<DioxusSandboxBuildRecord>;
-      if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) {
-        await fs.rm(file, { force: true });
-        result.removed += 1;
-        continue;
-      }
-      if (isProcessAlive(record.pid)) {
-        // Builds spawn detached (the pid leads its group); a record from an
-        // older layout may name a bare pid, so fall back to it when the
-        // group signal misses.
-        const pgid = typeof record.pgid === 'number' && record.pgid > 0 ? record.pgid : null;
-        let signaled = false;
-        if (pgid !== null && process.platform !== 'win32') {
-          try {
-            process.kill(-pgid, 'SIGKILL');
-            signaled = true;
-          } catch {
-            // Not a group leader (or already gone); try the pid itself.
-          }
+      const record = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<DioxusSandboxBuildRecord> | null;
+      const { pid, pgid, ownerPid, startedAtMs } = record ?? {};
+      if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid
+        && name === `${pid}.json` && pgid === (process.platform === 'win32' ? null : pid)
+        && typeof ownerPid === 'number' && Number.isSafeInteger(ownerPid) && ownerPid > 0 && ownerPid !== pid
+        && typeof startedAtMs === 'number' && Number.isSafeInteger(startedAtMs) && startedAtMs > 0) {
+        if (isProcessAlive(ownerPid)) continue;
+        const identity = (await readProcessIdentities([pid])).get(pid);
+        if ((!identity || identity.startedAtMs === null) && (isProcessAlive(pid) || isProcessGroupAlive(pgid))) {
+          throw new Error(`Unverifiable leftover Dioxus sandbox process ${pid}`);
         }
-        if (!signaled) {
-          try {
-            process.kill(record.pid, 'SIGKILL');
-            signaled = true;
-          } catch {
-            // Already exited between the aliveness probe and the kill.
+        if (identity && identity.startedAtMs === startedAtMs && identity.processGroupId === pgid) {
+          if (pgid !== null) {
+            const { survived } = await terminateProcessGroup(pgid, { termGraceMs: 500, killGraceMs: 1_000 });
+            if (survived) throw new Error(`Leftover Dioxus sandbox process group survived: ${pgid}`);
+          } else {
+            const tree = selectOwnedProcessTree([{ ...identity, startedAtMs }], await captureProcessSnapshot());
+            const { remainingPids } = await stopProcesses(tree.map((entry) => entry.pid), { termGraceMs: 500, killGraceMs: 1_000 });
+            if (remainingPids.length) throw new Error(`Leftover Dioxus sandbox process tree survived: ${pid}`);
           }
+          result.reaped += 1;
         }
-        if (signaled) result.reaped += 1;
       }
       await fs.rm(file, { force: true });
       result.removed += 1;
-    } catch {
-      // Raced with a live build's cleanup, or an unreadable record.
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(error);
     }
   }
+  if (errors.length) throw new AggregateError(errors, 'Dioxus sandbox process reap failed');
   return result;
 }
 
@@ -494,6 +471,7 @@ function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSig
   if (options.release) args.push('--release');
   return new Promise((resolve) => {
     const grouped = process.platform !== 'win32';
+    const spawnedAtMs = Date.now();
     const child = (options.spawnFn ?? spawn)(process.platform === 'win32' ? 'dx.exe' : 'dx', args, {
       cwd: dir, shell: false, detached: grouped, windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'], env: buildEnvironment(dir),
@@ -502,10 +480,10 @@ function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSig
     // if the daemon crashes mid-build. Removed on clean exit in `finish`;
     // if the write lands after `finish`, it removes itself immediately.
     let recordPath: string | null = null;
-    if (runDir) {
-      void writeBuildRecord(runDir, child).then((file) => {
+    if (runDir && child.pid) {
+      void writeBuildRecord(runDir, child.pid, spawnedAtMs, Date.now()).then((file) => {
         recordPath = file;
-        if (settled && file) void fs.rm(file, { force: true });
+        if (settled && file) removeBuildRecord(file);
       });
     }
     const chunks: Buffer[] = [];
@@ -542,7 +520,7 @@ function runDx(dir: string, options: DioxusSandboxBuildOptions, signal: AbortSig
       settled = true;
       clearTimeout(timer);
       clearTimeout(settleTimer);
-      if (recordPath) void fs.rm(recordPath, { force: true });
+      if (recordPath) removeBuildRecord(recordPath);
       signal.removeEventListener('abort', cancel);
       child.stdout?.off('data', capture);
       child.stderr?.off('data', capture);

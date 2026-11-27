@@ -19,6 +19,8 @@ export * from './api/artifacts.js';
 export * from './api/artifact-lint.js';
 export * from './api/deliverable-syntax.js';
 export * from './api/dev-preview.js';
+export * from './api/dioxus-sandbox.js';
+export * from './api/rust-previews.js';
 export * from './api/brands.js';
 export * from './api/brief.js';
 export * from './api/chat.js';

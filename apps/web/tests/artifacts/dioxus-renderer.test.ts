@@ -19,11 +19,9 @@ const rustFile: ProjectFile = { name: 'Card.rs', kind: 'code', mime: 'text/plain
 function dioxusContext(overrides: Record<string, unknown>): ArtifactRendererContext {
   const parsed = parseArtifactManifest(JSON.stringify({ ...manifestRecord, ...overrides }));
   if (!parsed) throw new Error('fixture manifest must parse');
-  // Boundary cast: the contracts `ArtifactKind`/`ArtifactRendererId` unions
-  // do not list `dioxus-component` yet (contracts completion owns that
-  // union), so the web-parsed manifest crosses into the strict context here.
-  // The context itself stays fully typed — no partials, no `any`.
-  const artifactManifest = parsed as unknown as ProjectFile['artifactManifest'];
+  // The renderer fixture has no metadata; the web parser also accepts
+  // client-local metadata whose type is wider than the persisted contract.
+  const { metadata: _metadata, ...artifactManifest } = parsed;
   return { file: { ...rustFile, artifactManifest }, isDeckHint: false };
 }
 

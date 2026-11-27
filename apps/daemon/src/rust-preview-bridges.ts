@@ -2,11 +2,6 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { constants, type Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-// Type-only bridge until packages/contracts/src/index.ts re-exports
-// ./api/rust-previews.js (Wave 2 R4); erased at runtime, so no cross-package
-// runtime coupling. R4 should switch this to '@open-design/contracts'.
-// NOTE: points at built declarations because tsconfig rootDir forbids
-// importing contracts sources directly into the daemon program.
 import type {
   RustPreviewCapabilities,
   RustPreviewMode,
@@ -14,7 +9,7 @@ import type {
   RustPreviewSnapshotCaptureResponse,
   RustPreviewSnapshotEntry,
   RustPreviewSnapshotFailure,
-} from '../../../packages/contracts/dist/api/rust-previews.js';
+} from '@open-design/contracts';
 import {
   detectRustUiFramework,
   readCargoManifest,
@@ -240,14 +235,7 @@ export async function detectRustPreviewCapabilities(projectDir: string): Promise
   return { ...detection, bins, examples, snapshots };
 }
 
-export interface NativeRustSnapshotRequest extends RustPreviewSnapshotCaptureRequest {
-  /**
-   * Per-request confirmation. This is never sufficient on its own: capture
-   * additionally requires daemon-side opt-in (see
-   * {@link CaptureNativeRustSnapshotOptions.daemonAllowNativeSnapshot}).
-   */
-  allowNativeSnapshot?: boolean;
-}
+export type NativeRustSnapshotRequest = RustPreviewSnapshotCaptureRequest;
 
 export interface CaptureNativeRustSnapshotOptions extends NativeRustSnapshotRequest {
   spawnFn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;

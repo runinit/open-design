@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import express from 'express';
+import { readProcessIdentities } from '@open-design/platform';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildDioxusSandbox,
@@ -210,27 +211,28 @@ describe('Dioxus sandbox process reaper (P2-3)', () => {
     expect(await fs.readdir(runDir)).toEqual(expect.arrayContaining(['999.json', 'notes.txt']));
   });
 
-  it('kills a live leftover group and spares current-daemon records', async () => {
-    const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+  it('reaps a verified leftover process but not a recycled PID or live owner', async () => {
+    const detached = process.platform !== 'win32';
+    const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore', detached });
     try {
       const runDir = resolveDioxusSandboxRunDir(runtimeDataDir);
       await fs.mkdir(runDir, { recursive: true });
       const record = path.join(runDir, `${sleeper.pid}.json`);
-      await fs.writeFile(record, JSON.stringify({ pid: sleeper.pid, pgid: sleeper.pid, startedAt: 1 }));
-      const past = new Date(Date.now() - 60_000);
-      await fs.utimes(record, past, past);
-      // A record newer than this daemon's own start belongs to a live owner.
-      // Stamp it in the future: coarse filesystem timestamp granularity can
-      // otherwise report its mtime as older than the sweep threshold.
-      const daemonStartedAtMs = Date.now();
-      const current = path.join(runDir, '424242.json');
-      await fs.writeFile(current, JSON.stringify({ pid: 424242, pgid: null, startedAt: Date.now() }));
-      const future = new Date(Date.now() + 60_000);
-      await fs.utimes(current, future, future);
-      const result = await reapLeftoverDioxusSandboxProcesses(runtimeDataDir, { daemonStartedAtMs });
+      const identity = (await readProcessIdentities([sleeper.pid!])).get(sleeper.pid!);
+      expect(identity?.startedAtMs).toBeGreaterThan(0);
+      const ownerPid = 2_147_483_647;
+      const base = { pid: sleeper.pid, pgid: detached ? sleeper.pid : null, ownerPid };
+      await fs.writeFile(record, JSON.stringify({ ...base, startedAtMs: 1 }));
+      await expect(reapLeftoverDioxusSandboxProcesses(runtimeDataDir)).resolves.toEqual({ reaped: 0, removed: 1 });
+      expect(sleeper.kill(0)).toBe(true);
+      const verified = { ...base, startedAtMs: identity!.startedAtMs };
+      await fs.writeFile(record, JSON.stringify({ ...verified, ownerPid: process.pid }));
+      await expect(reapLeftoverDioxusSandboxProcesses(runtimeDataDir)).resolves.toEqual({ reaped: 0, removed: 0 });
+      expect(sleeper.kill(0)).toBe(true);
+      await fs.writeFile(record, JSON.stringify(verified));
+      const result = await reapLeftoverDioxusSandboxProcesses(runtimeDataDir);
       expect(result).toEqual({ reaped: 1, removed: 1 });
       expect(await fs.access(record).then(() => false, () => true)).toBe(true);
-      expect(await fs.access(current).then(() => true, () => false)).toBe(true);
       // The exit may already have been delivered while awaiting above; only
       // wait when the child has not observably terminated yet.
       if (sleeper.exitCode === null && sleeper.signalCode === null) await once(sleeper, 'exit');

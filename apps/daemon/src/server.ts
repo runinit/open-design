@@ -924,8 +924,8 @@ import { registerDioxusSandboxRoutes } from './routes/dioxus-sandbox.js';
 import { registerRustPreviewBridgeRoutes } from './routes/rust-preview-bridges.js';
 import { registerBrowserSessionRoutes } from './routes/browser-sessions.js';
 import { createTerminalService } from './terminals.js';
-import { createDevPreviewProxyService } from './dev-preview-proxy.js';
-import { shutdownDioxusSandbox } from './dioxus-sandbox.js';
+import { createDevPreviewProxyService, reapLeftoverDevPreviewProcesses } from './dev-preview-proxy.js';
+import { reapLeftoverDioxusSandboxProcesses, shutdownDioxusSandbox } from './dioxus-sandbox.js';
 import { createBrowserSessionService } from './browser-sessions.js';
 import { registerSocialShareRoutes } from './routes/social-share.js';
 import { registerOpenDesignPublicMetadataRoutes } from './routes/open-design-public-metadata.js';
@@ -3268,6 +3268,13 @@ export async function startServer({
   // running any shutdown path) keep running until this point. Verify them by
   // OS identity and terminate them first thing, in the background: for as
   // long as a leftover runs it may be editing the project unsupervised.
+  const previewReapCutoff = Date.now();
+  void reapLeftoverDevPreviewProcesses(RUNTIME_DATA_DIR).catch((error) => {
+    console.warn('[dev-preview] leftover process reap failed', error);
+  });
+  void reapLeftoverDioxusSandboxProcesses(RUNTIME_DATA_DIR, { daemonStartedAtMs: previewReapCutoff }).catch((error) => {
+    console.warn('[dioxus-sandbox] leftover process reap failed', error);
+  });
   void reapLeftoverAgentProcesses({ runsLogDir: path.join(RUNTIME_DATA_DIR, 'runs') })
     .then((result) => {
       const unverified = result.skipped.filter((entry) => entry.verdict === 'unverifiable');
@@ -8580,7 +8587,7 @@ export async function startServer({
   // Interactive Terminal sessions (node-pty). In-memory, process-local, and
   // killed on daemon shutdown — see shutdownDaemonRuns below.
   const terminalService = createTerminalService();
-  const devPreviewProxy = createDevPreviewProxyService();
+  const devPreviewProxy = createDevPreviewProxyService({ runtimeDataDir: RUNTIME_DATA_DIR });
   const browserSessionService = createBrowserSessionService();
 
   // Tracks runs whose finalized assistant message has already been forwarded
@@ -18861,10 +18868,12 @@ export async function startServer({
           console.warn('[codex] closed-thread cleanup shutdown deadline reached', cleanupDrain);
         }
         await terminalService.shutdownActive();
-        await Promise.all([
+        const [preview, sandbox] = await Promise.allSettled([
           devPreviewProxy.shutdownActive(),
           shutdownDioxusSandbox(RUNTIME_DATA_DIR),
         ]);
+        if (preview.status === 'rejected') console.warn('[dev-preview] shutdown failed', preview.reason);
+        if (sandbox.status === 'rejected') console.warn('[dioxus-sandbox] shutdown failed', sandbox.reason);
         await browserSessionService.shutdownActive();
         await telemetry.flushStockTelemetry();
         await design.analytics.shutdown();

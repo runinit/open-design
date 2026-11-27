@@ -3,6 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Express, Response } from 'express';
+import type { DioxusSandboxBuildRequest, DioxusSandboxBuildResponse } from '@open-design/contracts';
 import { pathContains } from '@open-design/platform';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
 import {
@@ -187,7 +188,7 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
     if (!project) return sendApiError(res, 404, 'PROJECT_NOT_FOUND', 'project not found');
     if (!await authorizeProjectRequest(req, res, projectId, { mode: 'write', capability: 'writeFiles' })) return;
 
-    const { entry, sourceRs, css, release } = req.body ?? {};
+    const { entry, sourceRs, css, release }: DioxusSandboxBuildRequest = req.body ?? {};
     if (entry !== undefined && (typeof entry !== 'string' || !isRelativeFile(entry) || !/\.rs$/i.test(entry))) {
       return sendApiError(res, 400, 'BAD_REQUEST', 'entry must be a relative .rs path');
     }
@@ -256,7 +257,7 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
       previewUrl: previewPath,
       bundleId: result.bundleId,
       durationMs: result.durationMs, diagnostics: result.diagnostics, logs: result.logs,
-    });
+    } satisfies DioxusSandboxBuildResponse);
   });
 
   // P2-6/P3-3: the first path segment may pin an immutable bundle

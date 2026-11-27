@@ -23,6 +23,7 @@ import { SidecarFactory } from '@open-design/sidecar';
 import { APP_KEYS, SIDECAR_MESSAGES } from '@open-design/sidecar-proto';
 import { EXPORT_FORMATS, EXPORT_IMAGE_FORMATS, mediaFailureNextStep, parseApiFailureDetail } from '@open-design/contracts';
 import type { ArtifactLintFinding, LintArtifactCliResultEnvelope, LintArtifactResponse, LintFailOn } from '@open-design/contracts';
+import type { DioxusSandboxBuildRequest, RustPreviewSnapshotCaptureRequest } from '@open-design/contracts';
 import { buildExportCliRequestBody, buildExportCliResultEnvelope, resolveExportCliDeckMode } from './export-cli-request.js';
 import { exportRoutePath } from './export-cli-routing.js';
 import {
@@ -1240,7 +1241,7 @@ function printRootHelp() {
 
   od dev-preview <status|start|stop> <projectId> [--json]
   od dioxus-sandbox <status|build> [args]
-  od rust-previews <detect|snapshots> <projectId> [--json]
+  od rust-previews <detect|snapshots|capture> <projectId> [--json]
       Manage Rust UI previews through the daemon.
 
   od chat new --project <id> [--seed-from <cid>] [--fork-after <mid>] [--title "<t>"] [--json]
@@ -6757,11 +6758,16 @@ function runDevPreview(args: string[]) {
 }
 
 function runDioxusSandbox(args: string[]) {
-  return runRustPreviewCommand('dioxus-sandbox', args, { status: '', build: '<projectId> --entry <path>' });
+  return runRustPreviewCommand('dioxus-sandbox', args, {
+    status: '', build: '<projectId> (--entry <path> | --source-file <path|->) [--css <path>] [--release]',
+  });
 }
 
 function runRustPreviews(args: string[]) {
-  return runRustPreviewCommand('rust-previews', args, { detect: '<projectId>', snapshots: '<projectId>' });
+  return runRustPreviewCommand('rust-previews', args, {
+    detect: '<projectId>', snapshots: '<projectId>',
+    capture: '<projectId> --mode <example|test> --target <name> --output <file.png> [--label <text>]',
+  });
 }
 
 async function runRustPreviewCommand(
@@ -6775,6 +6781,9 @@ async function runRustPreviewCommand(
       .map(([name, params]) => `  od ${command} ${name}${params ? ' ' + params : ''} [--json]`);
     console.log(['Usage:', ...usage].join('\n'));
     console.log('Options: --daemon-url <url>, --workspace <id> --workspace-member <id>');
+    if (command === 'rust-previews') {
+      console.log('Capture runs native code and requires OD_ENABLE_NATIVE_RUST_SNAPSHOT=1 on the daemon. --output names the project snapshot.');
+    }
     if (!action) process.exitCode = 2;
     return;
   }
@@ -6783,11 +6792,23 @@ async function runRustPreviewCommand(
   }
   const sandboxStatus = command === 'dioxus-sandbox' && action === 'status';
   const stringFlags = new Set(['daemon-url', 'workspace', 'workspace-member']);
+  const booleanFlags = new Set(['json']);
   if (action === 'start') stringFlags.add('template');
-  if (action === 'build') stringFlags.add('entry');
+  if (action === 'build') {
+    for (const flag of ['entry', 'css', 'source-file']) stringFlags.add(flag);
+    booleanFlags.add('release');
+  }
+  if (action === 'capture') {
+    for (const flag of ['mode', 'target', 'output', 'label']) stringFlags.add(flag);
+  }
   let flags;
   try {
-    flags = parseFlags(rest, { string: stringFlags, boolean: new Set(['json']) });
+    flags = parseFlags(rest, { string: stringFlags, boolean: booleanFlags });
+    for (const flag of stringFlags) {
+      if (flags[flag] !== undefined && (!flags[flag].trim() || flags[flag].startsWith('--'))) {
+        throw new Error(`flag --${flag} requires a value`);
+      }
+    }
   } catch (error) {
     return exitWithStructuredError({ code: 'invalid-args', message: error instanceof Error ? error.message : String(error) });
   }
@@ -6795,15 +6816,40 @@ async function runRustPreviewCommand(
   if (ids.length !== (sandboxStatus ? 0 : 1) || (!sandboxStatus && !ids[0]?.trim())) {
     return exitWithStructuredError({ code: 'invalid-args', message: sandboxStatus ? 'Unexpected project ID.' : 'Expected one project ID.' });
   }
-  if (action === 'build' && (!flags.entry || flags.entry.startsWith('--'))) {
-    return exitWithStructuredError({ code: 'invalid-args', message: 'Pass --entry <path> to build a Dioxus component.' });
+  let body = action === 'start' ? { template: flags.template } : action === 'stop' ? {} : undefined;
+  if (action === 'build') {
+    const sourceFile = flags['source-file'];
+    if (Boolean(flags.entry) === Boolean(sourceFile)) {
+      return exitWithStructuredError({ code: 'invalid-args', message: 'Pass exactly one of --entry <path> or --source-file <path|->.' });
+    }
+    if (flags.release !== undefined && flags.release !== true) {
+      return exitWithStructuredError({ code: 'invalid-args', message: 'Pass --release without a value.' });
+    }
+    try {
+      const build: DioxusSandboxBuildRequest = {
+        entry: flags.entry,
+        release: flags.release,
+        sourceRs: sourceFile ? readFileSync(sourceFile === '-' ? 0 : sourceFile, 'utf8') : undefined,
+        css: flags.css ? readFileSync(flags.css, 'utf8') : undefined,
+      };
+      body = build;
+    } catch (error) {
+      return exitWithStructuredError({ code: 'invalid-args', message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  if (action === 'capture') {
+    if ((flags.mode !== 'example' && flags.mode !== 'test') || !flags.target || !flags.output) {
+      return exitWithStructuredError({ code: 'invalid-args', message: 'Pass --mode <example|test>, --target <name> and --output <file.png>.' });
+    }
+    const capture: RustPreviewSnapshotCaptureRequest = {
+      mode: flags.mode, target: flags.target, outputName: flags.output, label: flags.label, allowNativeSnapshot: true,
+    };
+    body = capture;
   }
   const base = (await projectDaemonUrl(flags)).replace(/\/$/, '');
   const workspaceHeaders = workspaceHeadersFromExplicitFlags(flags) ?? {};
   const route = sandboxStatus ? '/api/dioxus-sandbox/status'
-    : `/api/projects/${encodeURIComponent(ids[0]!)}/${command}/${action}`;
-  const body = action === 'start' ? { template: flags.template }
-    : action === 'build' ? { entry: flags.entry } : action === 'stop' ? {} : undefined;
+    : `/api/projects/${encodeURIComponent(ids[0]!)}/${command}/${action === 'capture' ? 'snapshots/capture' : action}`;
   try {
     const response = await fetch(base + route, body === undefined ? { headers: workspaceHeaders } : {
       method: 'POST', headers: { ...workspaceHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body),

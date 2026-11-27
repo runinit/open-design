@@ -1,15 +1,17 @@
-import type { SpawnOptions } from 'node:child_process';
+import { execFile, type SpawnOptions } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
-import type { DevPreviewStatusResponse, ProjectFileResponse } from '@open-design/contracts';
-import type { DioxusSandboxStatus } from '../src/dioxus-sandbox.js';
+import type {
+  DevPreviewStatusResponse, DioxusSandboxBuildResponse, DioxusSandboxStatusResponse, ProjectFileResponse,
+} from '@open-design/contracts';
 import { projectPoweredPreviewHostname } from '../src/http/powered-preview-origin.js';
 import type { StartServerResult } from '../src/server.js';
 
@@ -22,9 +24,67 @@ const ptySpawn = vi.hoisted(() => vi.fn(() => {
   };
 }));
 const toolEvents = new EventEmitter();
+const toolSpawns = vi.hoisted(() => vi.fn<(command: string, args: string[]) => void>());
+const previewShutdownFailure = vi.hoisted(() => new Error('Test preview shutdown failure'));
+const browserShutdown = vi.hoisted(() => vi.fn());
+const stockTelemetryFlush = vi.hoisted(() => vi.fn());
+const analyticsShutdown = vi.hoisted(() => vi.fn());
 
 // Keep the actual HTTP server, readiness checks, child processes, and teardown.
-// Substitute only the external tool executables and the native PTY boundary.
+// Substitute external tools and inject a failure after real preview teardown.
+vi.mock('../src/dev-preview-proxy.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/dev-preview-proxy.js')>();
+  return {
+    ...actual,
+    createDevPreviewProxyService(...args: Parameters<typeof actual.createDevPreviewProxyService>) {
+      const service = actual.createDevPreviewProxyService(...args);
+      return {
+        ...service,
+        async shutdownActive() {
+          await service.shutdownActive();
+          throw previewShutdownFailure;
+        },
+      };
+    },
+  };
+});
+vi.mock('../src/browser-sessions.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/browser-sessions.js')>();
+  return {
+    ...actual,
+    createBrowserSessionService(...args: Parameters<typeof actual.createBrowserSessionService>) {
+      const service = actual.createBrowserSessionService(...args);
+      return {
+        ...service,
+        async shutdownActive() {
+          browserShutdown();
+          await service.shutdownActive();
+        },
+      };
+    },
+  };
+});
+vi.mock('../src/routes/telemetry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/routes/telemetry.js')>();
+  return {
+    ...actual,
+    registerTelemetryRoutes(...args: Parameters<typeof actual.registerTelemetryRoutes>) {
+      const telemetry = actual.registerTelemetryRoutes(...args);
+      const shutdown = telemetry.analyticsService.shutdown.bind(telemetry.analyticsService);
+      vi.spyOn(telemetry.analyticsService, 'shutdown').mockImplementation(async () => {
+        analyticsShutdown();
+        await shutdown();
+      });
+      return {
+        ...telemetry,
+        async flushStockTelemetry() {
+          stockTelemetryFlush();
+          await telemetry.flushStockTelemetry();
+        },
+      };
+    },
+  };
+});
 vi.mock('node-pty', () => ({ spawn: ptySpawn }));
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -32,6 +92,7 @@ vi.mock('node:child_process', async (importOriginal) => {
     ...actual,
     spawn(command: string, args?: string[], options?: SpawnOptions) {
       if ((command === 'dx' || command === 'dx.exe') || (command === 'cargo' && options?.env?.OD_SNAPSHOT_OUT)) {
+        toolSpawns(command, args ?? []);
         const fixture = fileURLToPath(new URL('./fixtures/phase3-rust-toolchain.ts', import.meta.url));
         const child = actual.spawn(process.execPath, [fixture, ...(args ?? [])], options ?? {});
         if (args?.[0] === 'build') {
@@ -94,6 +155,7 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'od-phase3-studio-')));
   const toolchain = path.join(root, 'toolchain');
   const runtimeDataDir = path.join(root, 'runtime');
+  const warn = vi.spyOn(console, 'warn');
   vi.stubEnv('OD_DATA_DIR', runtimeDataDir);
   vi.stubEnv('OD_WORKSPACE_CONTEXT_SOURCE', undefined);
   vi.stubEnv('OD_ENABLE_NATIVE_RUST_SNAPSHOT', undefined);
@@ -110,6 +172,14 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     const { startServer } = await import('../src/server.js');
     daemon = await startServer({ host: '127.0.0.1', port: 0, returnServer: true }) as StartServerResult;
     const { url } = daemon;
+    const runCli = async (args: string[]) => {
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        fileURLToPath(new URL('../../../node_modules/tsx/dist/cli.mjs', import.meta.url)),
+        fileURLToPath(new URL('../src/cli.ts', import.meta.url)),
+        ...args, '--daemon-url', url, '--json',
+      ], { timeout: timeoutMs });
+      return JSON.parse(stdout);
+    };
     const call = (endpoint: string, init?: RequestInit) =>
       fetch(url + endpoint, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     const post = (endpoint: string, body: unknown = {}) => call(endpoint, {
@@ -135,19 +205,25 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     const liveStatus = async (endpoint = live) =>
       expectJson<DevPreviewStatusResponse>(await call(endpoint + '/status'));
     const startLive = async (endpoint = live) => {
-      await expectJson(await post(endpoint + '/start', { template: 'dx' }));
+      expect((await expectJson<DevPreviewStatusResponse>(await post(endpoint + '/start', { template: 'dx' }))).session)
+        .not.toHaveProperty('upstreamPort');
       await vi.waitFor(async () => {
         const status = await liveStatus(endpoint);
         expect(status, JSON.stringify(status)).toMatchObject({ active: true, session: { status: 'running' } });
       }, { timeout: timeoutMs });
-      return (await liveStatus(endpoint)).session!.upstreamPort;
+      const args = toolSpawns.mock.lastCall?.[1] ?? [];
+      const port = Number(args[args.indexOf('--port') + 1]);
+      expect(port).toBeGreaterThan(0);
+      return port;
     };
     const expectUpstreamStopped = (port: number) =>
       expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(timeoutMs) }))
         .rejects.toMatchObject({ cause: { code: 'ECONNREFUSED' } });
 
     expect(await liveStatus()).toEqual({ active: false, detectedTemplate: 'dx', session: null });
+    expect((await preview(live + '/start', 'POST')).status).toBe(403);
     const port = await startLive();
+    expect(await readdir(path.join(runtimeDataDir, 'run', 'dev-preview'))).toHaveLength(1);
     expect((await call(app)).status).toBe(403);
     expect((await preview('/api/projects')).status).toBe(403);
     expect((await preview('/api/projects/other/dev-preview/app/')).status).toBe(403);
@@ -162,6 +238,10 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     expect(await preview(app + 'wasm/app_bg.wasm')).toMatchObject({
       status: 200, headers: { 'content-type': 'application/wasm' }, bytes: wasm,
     });
+    daemon.server.once('upgrade', (_req, socket) => {
+      socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    });
+    expect((await upgrade(url, new URL(url).host, '/unrelated-upgrade')).status).toBe(426);
     expect((await upgrade(url, previewHost, '/api/projects/other/dev-preview/app/_dioxus')).status).toBe(403);
     const upgraded = await upgrade(url, previewHost, app + '_dioxus');
     client = upgraded.socket;
@@ -186,7 +266,7 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     await expectUpstreamStopped(deletedPort);
 
     const statusPath = '/api/dioxus-sandbox/status';
-    const { sandboxDir } = await expectJson<DioxusSandboxStatus>(await call(statusPath));
+    const { sandboxDir } = await expectJson<DioxusSandboxStatusResponse>(await call(statusPath));
     expect(sandboxDir).toBe(path.join(runtimeDataDir, 'cache', 'dioxus-sandbox'));
     const manifest = { kind: 'dioxus-component', renderer: 'dioxus-component', exports: ['rs', 'html', 'zip'] };
     const entry = 'Card.rs';
@@ -194,13 +274,26 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     expect(stored.file.artifactManifest).toMatchObject({ ...manifest, entry });
     const buildPath = studio + '/dioxus-sandbox/build';
     expect((await preview(buildPath, 'POST')).status).toBe(403);
-    const built = await expectJson<{ previewUrl: string }>(await post(buildPath, { entry }));
+    const spawnCount = toolSpawns.mock.calls.length;
+    expect(await expectJson(await post(buildPath, { sourceRs: 'rsx! { p { include_str!("fixture.txt") } }' }), 422))
+      .toMatchObject({ ok: false, code: 'UNSAFE_SOURCE' });
+    expect(toolSpawns).toHaveBeenCalledTimes(spawnCount);
+    const built = await expectJson<Extract<DioxusSandboxBuildResponse, { ok: true }>>(await post(buildPath, { entry }));
     const index = built.previewUrl;
-    expect(index).toBe(studio + '/dioxus-sandbox/preview/index.html');
+    expect(built.bundleId).toBeTruthy();
+    expect(index).toBe(studio + '/dioxus-sandbox/preview/' + built.bundleId + '/index.html');
     expect(await expectJson(await call(statusPath))).toMatchObject({ initialized: true, building: false, toolchains: { dx: true, cargo: true } });
     const cargo = path.join(sandboxDir, 'Cargo.toml');
     const warmMtime = (await stat(cargo)).mtimeMs;
-    await expectJson(await post(buildPath, { entry }));
+    const sourceFile = path.join(root, 'client.rs');
+    const cssFile = path.join(root, 'client.css');
+    await writeFile(sourceFile, 'rsx! { p { "Phase 3 card release" } }');
+    const css = 'p { color: blue; }';
+    await writeFile(cssFile, css);
+    expect(await runCli(['dioxus-sandbox', 'build', studioId, '--source-file', sourceFile, '--css', cssFile, '--release']))
+      .toMatchObject({ ok: true, bundleId: expect.any(String) });
+    expect(toolSpawns.mock.lastCall?.[1]).toEqual(['build', '--platform', 'web', '--release']);
+    expect(await readFile(path.join(sandboxDir, 'assets', 'main.css'), 'utf8')).toBe(css);
     expect((await stat(cargo)).mtimeMs).toBe(warmMtime);
     const sandboxHtml = await preview(index);
     expect(sandboxHtml.status).toBe(200);
@@ -229,9 +322,16 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     await expectJson(await call(terminals + '/' + terminal.id, { method: 'DELETE' }));
     const snapshots = native + '/rust-previews/snapshots';
     const capture = { mode: 'example', target: 'demo', outputName: 'card.png' };
-    expect((await post(snapshots + '/capture', capture)).status).toBe(403);
-    expect(await expectJson(await post(snapshots + '/capture', { ...capture, allowNativeSnapshot: true })))
-      .toMatchObject({ ok: true, snapshot: { name: 'card.png', framework: 'gpui', width: 1, height: 1 } });
+    const confirmedCapture = { ...capture, allowNativeSnapshot: true };
+    expect(await expectJson(await post(snapshots + '/capture', confirmedCapture), 403))
+      .toMatchObject({ error: { code: 'SNAPSHOT_DISABLED' } });
+    vi.stubEnv('OD_ENABLE_NATIVE_RUST_SNAPSHOT', '1');
+    expect((await requestOnPreviewHost(url, 'phase3-gpui', snapshots + '/capture', 'POST')).status).toBe(403);
+    expect(await expectJson(await post(snapshots + '/capture', capture), 403))
+      .toMatchObject({ error: { code: 'SNAPSHOT_DISABLED' } });
+    expect(await runCli(['rust-previews', 'capture', 'phase3-gpui', '--mode', 'example', '--target', 'demo',
+      '--output', 'card.png', '--label', 'Card']))
+      .toMatchObject({ ok: true, snapshot: { name: 'card.png', label: 'Card', framework: 'gpui', width: 1, height: 1 } });
     expect(await expectJson(await call(snapshots))).toMatchObject({ snapshots: [{ name: 'card.png' }] });
     expect((await call(snapshots + '/..%2fcard.png')).status).toBe(400);
     const png = await call(snapshots + '/card.png');
@@ -247,6 +347,10 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     const pending = post(buildPath, { entry: 'Hold.rs' }).then((response) => expectJson(response, 503));
     await Promise.race([waiting, pending.then(() => { throw new Error('Build exited before shutdown'); })]);
     await daemon.shutdown();
+    expect(warn).toHaveBeenCalledWith('[dev-preview] shutdown failed', previewShutdownFailure);
+    expect(browserShutdown).toHaveBeenCalledOnce();
+    expect(stockTelemetryFlush).toHaveBeenCalledOnce();
+    expect(analyticsShutdown).toHaveBeenCalledOnce();
     await expectUpstreamStopped(shutdownPort);
     expect(await pending).toMatchObject({ code: 'BUILD_CANCELLED' });
     expect(await expectJson(await post(buildPath, { entry }), 503)).toMatchObject({ code: 'BUILD_CANCELLED' });
@@ -258,6 +362,7 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
         finally { await new Promise<void>((resolve, reject) => daemon!.server.close((error) => error ? reject(error) : resolve())); }
       }
     } finally {
+      warn.mockRestore();
       vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true });
     }

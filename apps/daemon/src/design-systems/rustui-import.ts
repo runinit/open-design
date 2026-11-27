@@ -359,8 +359,8 @@ function withFetchBudget(fetchImpl: RustUiFetch, loopbackOrigin?: string, forbid
     if (isLoopbackHost(safeUrl.hostname) && safeUrl.origin !== loopbackOrigin) {
       throw badRequest('a registry may not fetch a different loopback origin');
     }
-    if (forbiddenLoopbackPort !== undefined && isLoopbackHost(safeUrl.hostname)
-        && safeUrl.port === String(forbiddenLoopbackPort)) {
+    const port = safeUrl.port ? Number(safeUrl.port) : safeUrl.protocol === 'https:' ? 443 : 80;
+    if (port === forbiddenLoopbackPort && isLoopbackHost(safeUrl.hostname)) {
       throw badRequest('a registry may not fetch the daemon loopback port');
     }
     const remaining = deadline - performance.now();

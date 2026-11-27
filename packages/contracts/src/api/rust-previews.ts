@@ -39,6 +39,8 @@ export interface RustPreviewSnapshotCaptureRequest {
   target: string;
   outputName: string;
   label?: string;
+  /** Per-request confirmation; the daemon must also opt in independently. */
+  allowNativeSnapshot?: boolean;
 }
 
 export type RustPreviewSnapshotFailure =
