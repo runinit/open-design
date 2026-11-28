@@ -9676,16 +9676,21 @@ export async function startServer({
     authorizeProjectRequest,
     isDaemonShuttingDown: () => daemonShuttingDown,
     // Active design-system layer for sandbox previews: tokens + Tailwind v4
-    // companion, bounded like auto-discovered project CSS. Missing files,
-    // over-budget layers, and read errors degrade to no design-system layer
-    // instead of failing the build.
-    readDesignSystemCss: async (designSystemId: string) => {
+    // companion, bounded like auto-discovered project CSS. The request's
+    // workspace scope resolves team-bound systems from their workspace root
+    // and enforces personal/workspace bindings inside the reader. Missing
+    // files, over-budget layers, and read errors degrade to no
+    // design-system layer instead of failing the build.
+    readDesignSystemCss: async (
+      designSystemId: string,
+      scope: { workspaceId: string; workspaceMemberId: string } | null,
+    ) => {
       try {
         const layers: string[] = [];
         let remaining = MAX_DIOXUS_SANDBOX_DESIGN_SYSTEM_CSS_BYTES;
         for (const file of ['tokens.css', 'tailwind-v4.css']) {
           if (remaining <= 0) break;
-          const found = await readAvailableDesignSystemStaticFile(designSystemId, file);
+          const found = await readAvailableDesignSystemStaticFile(designSystemId, file, scope ?? {});
           if (!found || found.bytes.length > remaining) continue;
           const text = found.bytes.toString('utf8');
           if (!text.trim()) continue;
@@ -9697,6 +9702,7 @@ export async function startServer({
         return null;
       }
     },
+    validateDesignSystemId: (id, scope) => validateProjectDesignSystemId(id, scope ?? {}),
   });
   registerRustPreviewBridgeRoutes(app, {
     db,

@@ -33,6 +33,8 @@ import {
   DIOXUS_SANDBOX_BASE_CSS,
   extractRustClassCandidates,
   loadDioxusTailwindCompiler,
+  MAX_CLASS_CANDIDATES,
+  MAX_COMPILED_CSS_BYTES,
   sanitizeDioxusSandboxCssLayers,
 } from '../src/dioxus-sandbox-css.js';
 import { resolveProjectFilePath } from '../src/projects.js';
@@ -1230,6 +1232,119 @@ describe('Dioxus sandbox CSS pipeline (E1)', () => {
     expect(css).not.toContain('@import');
     expect(css).not.toContain('.flex');
   });
+
+  it('strips @source inline() bombs case-insensitively, through comments and escapes', async () => {
+    const bombLayer = [
+      '@source inline("{p,m,px,py,mx,my,pt,pb,w,h}-{0..100000}");',
+      '@SOURCE not inline("nope");',
+      '@\\73 ource inline("escaped");',
+      '@s/*x*/ource inline("commented");',
+      '.kept { color: green; }',
+    ].join('\n');
+    const sanitizeStart = Date.now();
+    const sanitized = sanitizeDioxusSandboxCssLayers([bombLayer]);
+    expect(Date.now() - sanitizeStart).toBeLessThan(1_000);
+    expect(sanitized.css).not.toMatch(/@source/i);
+    expect(sanitized.css).not.toContain('inline(');
+    const start = Date.now();
+    const css = await compileDioxusSandboxCss({
+      sourceRs: 'rsx! { div { class: "flex" } }',
+      customCss: bombLayer,
+    });
+    expect(Date.now() - start).toBeLessThan(30_000);
+    expect(css).not.toMatch(/@source/i);
+    expect(css).not.toContain('inline(');
+    expect(css).not.toContain('.p-50000');
+    expect(css).toContain('.flex');
+    expect(css).toContain('.kept');
+    expect(Buffer.byteLength(css, 'utf8')).toBeLessThan(MAX_COMPILED_CSS_BYTES);
+  });
+
+  it('drops source() and other arguments when hoisting allowed tailwindcss imports', () => {
+    const { tailwindImports, css } = sanitizeDioxusSandboxCssLayers([
+      '@import "tailwindcss" source("../src");\n@import "tailwindcss/theme.css" layer(base);\n.x { color: red; }',
+    ]);
+    expect(tailwindImports).toEqual(['@import "tailwindcss";', '@import "tailwindcss/theme.css";']);
+    expect(css).not.toContain('source(');
+    expect(css).not.toContain('@import');
+    expect(css).toContain('.x');
+  });
+
+  it('leaves @-words in declaration values and strings alone', () => {
+    const { tailwindImports, css } = sanitizeDioxusSandboxCssLayers([
+      '.icons { background: url(assets/img@2x.png); content: "@source not-a-rule"; }',
+    ]);
+    expect(tailwindImports).toEqual([]);
+    expect(css).toContain('url(assets/img@2x.png)');
+    expect(css).toContain('"@source not-a-rule"');
+  });
+
+  it('falls back to sanitized layers when compiler output exceeds 2 MiB', async () => {
+    const huge = `.huge { content: "${'x'.repeat(MAX_COMPILED_CSS_BYTES)}"; }`;
+    const css = await compileDioxusSandboxCss({
+      sourceRs: 'rsx! { div { class: "flex" } }',
+      customCss: '.custom { color: green; }',
+    }, {
+      loadTailwind: async () => ({
+        module: { compile: async () => ({ build: () => huge }) },
+        packageDir: '/none',
+      }),
+    });
+    expect(css).toContain('.custom');
+    expect(css).not.toContain('.huge');
+    expect(Buffer.byteLength(css, 'utf8')).toBeLessThan(MAX_COMPILED_CSS_BYTES);
+  });
+
+  it('scans pathological raw-string openers in linear time', () => {
+    const adversarial = 'class:r#"'.repeat(20_000);
+    const start = Date.now();
+    expect(extractRustClassCandidates(adversarial)).toEqual([]);
+    expect(Date.now() - start).toBeLessThan(100);
+  });
+
+  it('caps extracted candidates and stops scanning once the cap is reached', () => {
+    const source = `rsx! { ${Array.from({ length: 15_000 }, (_, n) => `class: "p-${n}"`).join(' ')} }`;
+    const candidates = extractRustClassCandidates(source);
+    expect(candidates).toHaveLength(MAX_CLASS_CANDIDATES);
+    expect(MAX_CLASS_CANDIDATES).toBe(10_000);
+    expect(candidates[0]).toBe('p-0');
+  });
+
+  it('compiles Tailwind v4 arbitrary-value utilities with brackets', async () => {
+    const css = await compileDioxusSandboxCss({
+      sourceRs: 'rsx! { div { class: "w-[320px] bg-[#0af]" } }',
+    });
+    expect(css).toContain('w-\\[320px\\]');
+    expect(css).toContain('width: 320px');
+    expect(css).toContain('bg-\\[\\#0af\\]');
+    expect(css).toContain('background-color');
+  });
+
+  it('does not inject Tailwind preflight for plain components without candidates', async () => {
+    const css = await compileDioxusSandboxCss({ sourceRs: 'rsx! { h1 { "Hi" } }' });
+    expect(css).toContain('color-scheme');
+    expect(css).not.toContain('box-sizing');
+    expect(css).not.toContain('@import');
+    const styled = await compileDioxusSandboxCss({
+      sourceRs: 'rsx! { h1 { "Hi" } }',
+      customCss: 'h1 { color: red; }',
+    });
+    expect(styled).toContain('color: red');
+    expect(styled).not.toContain('box-sizing');
+  });
+
+  it('still compiles when a layer references tailwindcss, @theme, or @utility', async () => {
+    const viaImport = await compileDioxusSandboxCss({
+      sourceRs: 'rsx! { h1 { "Hi" } }',
+      customCss: '@import "tailwindcss";\n@theme { --color-brand: #0af; }',
+    });
+    expect(viaImport).toContain('box-sizing');
+    const viaUtility = await compileDioxusSandboxCss({
+      sourceRs: 'rsx! { h1 { "Hi" } }',
+      customCss: '@utility foo { color: red; }',
+    });
+    expect(viaUtility).toContain('box-sizing');
+  });
 });
 
 describe('Dioxus sandbox auto styling routes (E1)', () => {
@@ -1277,7 +1392,7 @@ describe('Dioxus sandbox auto styling routes (E1)', () => {
         body: JSON.stringify({ entry: 'Card.rs' }),
       });
       expect(built.status).toBe(200);
-      expect(readDesignSystemCss).toHaveBeenCalledWith('ds-row');
+      expect(readDesignSystemCss).toHaveBeenCalledWith('ds-row', null);
       const css = await fetch(`${base}/api/projects/styled/dioxus-sandbox/preview/assets/od-sandbox.css`);
       expect(css.status).toBe(200);
       const text = await css.text();
@@ -1329,9 +1444,64 @@ describe('Dioxus sandbox auto styling routes (E1)', () => {
         body: JSON.stringify({ entry: 'Card.rs' }),
       });
       expect(built.status).toBe(200);
-      expect(readDesignSystemCss).toHaveBeenCalledWith('ds-meta');
+      expect(readDesignSystemCss).toHaveBeenCalledWith('ds-meta', null);
       const css = await fetch(`${base}/api/projects/meta/dioxus-sandbox/preview/assets/od-sandbox.css`);
       expect(await css.text()).toContain('--ds-meta-token');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  it('scopes design-system reads to the request workspace and validates ids', async () => {
+    const projectsDir = path.join(runtimeDataDir, 'projects');
+    await fs.mkdir(path.join(projectsDir, 'scoped'), { recursive: true });
+    await fs.writeFile(path.join(projectsDir, 'scoped', 'Card.rs'), artifact('scoped card').sourceRs);
+    const readDesignSystemCss = vi.fn(async () => ':root { --ds-scoped-token: 1; }');
+    const validateDesignSystemId = vi.fn(async (id: unknown) =>
+      (id === 'ds-bad' ? { ok: false } : { ok: true, id }));
+    const app = express();
+    app.use(express.json());
+    registerDioxusSandboxRoutes(app, {
+      db: null,
+      paths: { RUNTIME_DATA_DIR: runtimeDataDir, PROJECTS_DIR: projectsDir },
+      projectStore: { getProject: (_db, id) => id === 'scoped'
+        ? { designSystemId: 'ds-bad', metadata: { designSystemId: 'ds-good' } }
+        : null },
+      projectFiles: { resolveProjectFilePath },
+      authorizeProjectRequest: async () => true,
+      readDesignSystemCss,
+      validateDesignSystemId,
+      buildOptions: { ...toolchain, spawnFn: (_command, _args, options) => {
+        const { child, process } = fakeChild();
+        void writeBundle(options.cwd as string, 'scoped').then(() => {
+          child.emit('close', 0, null);
+        }, (err: unknown) => child.emit('error', err));
+        return process;
+      } },
+    });
+    const server = app.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('expected TCP address');
+      const base = `http://127.0.0.1:${address.port}`;
+      const built = await fetch(`${base}/api/projects/scoped/dioxus-sandbox/build`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-od-workspace-id': 'ws-1',
+          'x-od-workspace-member-id': 'member-1',
+        },
+        body: JSON.stringify({ entry: 'Card.rs' }),
+      });
+      expect(built.status).toBe(200);
+      const scope = { workspaceId: 'ws-1', workspaceMemberId: 'member-1' };
+      // The invalid row id falls through to the validated metadata fallback.
+      expect(validateDesignSystemId).toHaveBeenCalledWith('ds-bad', scope);
+      expect(validateDesignSystemId).toHaveBeenCalledWith('ds-good', scope);
+      expect(readDesignSystemCss).toHaveBeenCalledWith('ds-good', scope);
+      const css = await fetch(`${base}/api/projects/scoped/dioxus-sandbox/preview/assets/od-sandbox.css`);
+      expect(await css.text()).toContain('--ds-scoped-token');
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
     }
@@ -1392,11 +1562,17 @@ describe('Dioxus sandbox Seatbelt hardening (E1 item #7)', () => {
     const { args } = await buildOsSandboxedSpawn('dx', ['build'], dir, env, { osSandbox: 'sandbox-exec' });
     const profile = args[1]!;
     expect(profile).toContain('(deny default)');
-    expect(profile).toContain('(allow mach-lookup)');
-    expect(profile).toContain('(allow file-read-metadata)');
+    expect(profile).toContain('(allow mach-lookup (global-name-prefix "com.apple.system.")');
+    expect(profile).toContain('(global-name "com.apple.SecurityServer")');
+    expect(profile).not.toContain('(allow mach-lookup)');
+    expect(profile).toContain('(allow file-read-metadata (subpath');
+    expect(profile).not.toContain('(allow file-read-metadata)');
     expect(profile).toContain('(subpath "/private/var/db")');
     expect(profile).toContain('(subpath "/private/etc")');
     expect(profile).toContain('(literal "/dev/random")');
+    // One merged file-read* rule: no duplicated device literals.
+    expect(profile.match(/\(allow file-read\*/g)).toHaveLength(1);
+    expect(profile.match(/\(literal "\/dev\/urandom"\)/g)).toHaveLength(1);
     expect(profile).not.toContain(`(subpath ${JSON.stringify(home)})`);
     expect(profile).not.toContain(`(subpath ${JSON.stringify(cargo)})`);
     expect(profile).not.toContain('credentials.toml');

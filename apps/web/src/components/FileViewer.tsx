@@ -20063,10 +20063,10 @@ function TextViewer({
   const [text, setText] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [copied, setCopied] = useState(false);
-  const [dioxusPreview, setDioxusPreview] = useState(false);
-  useEffect(() => {
-    setDioxusPreview(false);
-  }, [projectId, file.name]);
+  // The filename being previewed — not a boolean — so switching from A.rs
+  // (in preview mode) to B.rs never mounts the viewer for B on render 1
+  // before any reset effect runs.
+  const [dioxusPreviewFor, setDioxusPreviewFor] = useState<string | null>(null);
   useEffect(() => {
     setText(null);
     let cancelled = false;
@@ -20111,12 +20111,12 @@ function TextViewer({
   // even without a `.artifact.json` manifest (those render
   // `DioxusComponentViewer` directly and never reach this viewer).
   const canPreviewInDioxus = looksLikeDioxusComponentSource(file.name, text);
-  if (dioxusPreview && canPreviewInDioxus) {
+  if (dioxusPreviewFor === file.name && canPreviewInDioxus) {
     return (
       <DioxusComponentViewer
         projectId={projectId}
         file={file}
-        onBackToCode={() => setDioxusPreview(false)}
+        onBackToCode={() => setDioxusPreviewFor(null)}
       />
     );
   }
@@ -20130,7 +20130,7 @@ function TextViewer({
             <button
               type="button"
               className="viewer-action"
-              onClick={() => setDioxusPreview(true)}
+              onClick={() => setDioxusPreviewFor(file.name)}
               title={t('rustPreview.previewInDioxus')}
             >
               <Icon name="eye" size={13} />

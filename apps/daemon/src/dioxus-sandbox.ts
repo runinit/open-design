@@ -736,16 +736,34 @@ export async function buildOsSandboxedSpawn(
     ] };
   }
   const subpath = (p: string) => `(subpath ${JSON.stringify(p)})`;
-  const readOnly = ['/usr', '/bin', '/System', '/Library', ...mounts.map(({ source }) => source)];
-  // Item #7: the macOS toolchain needs mach lookups, metadata stats, and
-  // reads of the system databases; $HOME and ~/.cargo credentials stay
-  // denied via `(deny default)`. Real macOS end-to-end validation still
-  // requires running on a macOS host.
+  const literal = (p: string) => `(literal ${JSON.stringify(p)})`;
+  const readOnly = [...new Set([
+    '/usr', '/bin', '/System', '/Library', '/private/var/db', '/private/etc',
+    ...mounts.map(({ source }) => source), sandboxDir,
+  ])];
+  // Metadata traversal needs the ancestor directories of every allowed path
+  // as exact literals — never as subpaths, which would expose sibling
+  // secrets such as `~/.cargo/credentials.toml` through a shared parent.
+  const metadataAncestors = [...new Set(readOnly.flatMap((allowed) => {
+    const ancestors: string[] = [];
+    let dir = path.dirname(allowed);
+    for (;;) {
+      if (!readOnly.includes(dir)) ancestors.push(dir);
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return ancestors;
+  }))].sort();
+  // Item #7: the macOS toolchain needs scoped Mach lookups, metadata stats
+  // over the mounted paths, and reads of the system databases; $HOME and
+  // ~/.cargo credentials stay denied via `(deny default)`. Real macOS
+  // end-to-end validation still requires running on a macOS host.
   const profile = [...SEATBELT_BASE,
-    '(allow mach-lookup)',
-    '(allow file-read-metadata)',
-    `(allow file-read* ${[...new Set([...readOnly, sandboxDir])].map(subpath).join(' ')} (literal "/dev/null") (literal "/dev/urandom"))`,
-    '(allow file-read* (subpath "/private/var/db") (subpath "/private/etc") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))',
+    '(allow mach-lookup (global-name-prefix "com.apple.system.") (global-name-prefix "com.apple.coreservices.")'
+      + ' (global-name "com.apple.SecurityServer") (global-name "com.apple.bsd.dirhelper"))',
+    `(allow file-read-metadata ${readOnly.map(subpath).join(' ')}${metadataAncestors.map((dir) => ` ${literal(dir)}`).join('')})`,
+    `(allow file-read* ${readOnly.map(subpath).join(' ')} (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))`,
     `(allow file-write* ${subpath(sandboxDir)} (literal "/dev/null"))`,
   ].join('\n');
   return { bin: 'sandbox-exec', cwd: sandboxDir, env: isolatedEnv, args: ['-p', profile, dx, ...args] };

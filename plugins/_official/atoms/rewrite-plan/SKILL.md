@@ -43,9 +43,12 @@ matching step has `risk: 'high'` and the user explicitly confirmed.
 
 For Cargo repos, classify: `Cargo.toml`, `Dioxus.toml`,
 `Trunk.toml`, `main.rs`, `lib.rs`, `app.rs`, `theme.rs`,
-`app.slint` → `shell`; `views/` / `pages/` / `routes/` /
-`screens/` → `route`; `components/` `.rs` / `.slint` files →
-`leaf`. Shared theme / state modules stay `shared`.
+`main.slint`, `app.slint`, `theme.slint` → `shell` (matched by
+basename, so a crate-root `theme.rs` / `theme.slint` is always
+`shell`); `app/` / `views/` / `pages/` / `routes/` / `screens/`
+→ `route`; `components/` `.rs` / `.slint` files → `leaf`.
+Nested helpers with other names under shared dirs (`src/shared/`,
+`src/lib/`, …) stay `shared`.
 
 ## Convergence
 

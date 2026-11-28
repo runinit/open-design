@@ -5,6 +5,7 @@ import type { Express, Response } from 'express';
 import type { DioxusSandboxBuildRequest, DioxusSandboxBuildResponse, DioxusSandboxLatestResponse } from '@open-design/contracts';
 import { pathContains } from '@open-design/platform';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
+import { workspaceResourceContextFromRequest } from '../collab/workspace-resource-mutation.js';
 import { compileDioxusSandboxCss } from '../dioxus-sandbox-css.js';
 import {
   buildDioxusSandbox,
@@ -27,6 +28,12 @@ import { rewriteWasmBundleAssetUrlsForPreview } from '../wasm-preview.js';
 
 const MAX_ARTIFACT_BYTES = 1024 * 1024;
 
+/** Workspace scope of the authorized request, for team/personal design-system resolution. */
+export interface DioxusDesignSystemScope {
+  workspaceId: string;
+  workspaceMemberId: string;
+}
+
 export interface RegisterDioxusSandboxRoutesDeps extends RouteDeps<'db'> {
   paths: Pick<PathDeps, 'RUNTIME_DATA_DIR' | 'PROJECTS_DIR'>;
   projectStore: { getProject: (db: RouteDeps<'db'>['db'], projectId: string) => { metadata?: unknown; designSystemId?: unknown } | null | undefined };
@@ -38,7 +45,9 @@ export interface RegisterDioxusSandboxRoutesDeps extends RouteDeps<'db'> {
   isDaemonShuttingDown?: () => boolean;
   buildOptions?: Omit<DioxusSandboxBuildOptions, 'artifact' | 'projectId' | 'release' | 'entry'>;
   /** Active design-system stylesheet (`tokens.css` + `tailwind-v4.css`); wired by Wave 2 E4. */
-  readDesignSystemCss?: (designSystemId: string) => Promise<string | null>;
+  readDesignSystemCss?: (designSystemId: string, scope: DioxusDesignSystemScope | null) => Promise<string | null>;
+  /** Catalog validator for the project's design-system id (row field first, metadata fallback). */
+  validateDesignSystemId?: (id: unknown, scope: DioxusDesignSystemScope | null) => Promise<{ ok: boolean; id?: unknown }>;
 }
 
 function isRelativeFile(file: string): boolean {
@@ -60,7 +69,7 @@ function failureStatus(error: unknown): 400 | 404 | 413 {
 }
 
 async function readBoundedTextFile(filePath: string, maxBytes: number, tooLargeMessage: string): Promise<string> {
-  const handle = await fs.open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+  const handle = await fs.open(filePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error('expected a regular file');
@@ -146,13 +155,36 @@ async function readAutoProjectCss(
   return layers.length ? layers.join('\n') : null;
 }
 
-function activeDesignSystemId(project: { metadata?: unknown; designSystemId?: unknown }): string | null {
-  if (typeof project.designSystemId === 'string' && project.designSystemId.trim()) return project.designSystemId;
+/**
+ * The project's design-system id: the row field first, the metadata fallback
+ * second, each validated against the locally reconciled catalog when a
+ * validator is wired. An invalid row id falls through to the metadata id
+ * instead of failing the build; styling degrades, never breaks.
+ */
+async function resolveActiveDesignSystemId(
+  project: { metadata?: unknown; designSystemId?: unknown },
+  scope: DioxusDesignSystemScope | null,
+  validate?: RegisterDioxusSandboxRoutesDeps['validateDesignSystemId'],
+): Promise<string | null> {
+  const rowId = typeof project.designSystemId === 'string' && project.designSystemId.trim()
+    ? project.designSystemId : null;
   const metadata = project.metadata as { designSystemId?: unknown } | null | undefined;
-  if (metadata && typeof metadata.designSystemId === 'string' && metadata.designSystemId.trim()) {
-    return metadata.designSystemId;
+  const metaId = metadata && typeof metadata.designSystemId === 'string' && metadata.designSystemId.trim()
+    ? metadata.designSystemId : null;
+  for (const candidate of [rowId, metaId]) {
+    if (!candidate) continue;
+    if (!validate) return candidate;
+    const verdict = await validate(candidate, scope).catch(() => null);
+    if (verdict?.ok && typeof verdict.id === 'string' && verdict.id) return verdict.id;
   }
   return null;
+}
+
+/** Workspace scope claimed by the authorized request, or null when unclaimed/partial. */
+function designSystemScopeFromRequest(req: { headers?: unknown; query?: unknown }): DioxusDesignSystemScope | null {
+  const claimed = workspaceResourceContextFromRequest(req);
+  if (!claimed || claimed === 'missing') return null;
+  return { workspaceId: claimed.workspaceId, workspaceMemberId: claimed.workspaceMemberId };
 }
 
 /** Test seam: drop all minted preview scopes. */
@@ -288,9 +320,10 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
     // utilities for the staged source, compiled into one sandbox stylesheet.
     // A styling failure degrades to plain layers inside the compiler; a
     // design-system read failure degrades to no design-system layer.
-    const designSystemId = activeDesignSystemId(project);
+    const designSystemScope = designSystemScopeFromRequest(req);
+    const designSystemId = await resolveActiveDesignSystemId(project, designSystemScope, deps.validateDesignSystemId);
     const designSystemCss = designSystemId && deps.readDesignSystemCss
-      ? await deps.readDesignSystemCss(designSystemId).catch(() => null)
+      ? await deps.readDesignSystemCss(designSystemId, designSystemScope).catch(() => null)
       : null;
     const projectCss = await readAutoProjectCss(resolveProjectFilePath, PROJECTS_DIR, projectId, project.metadata, entry);
     const compiledCss = await compileDioxusSandboxCss({

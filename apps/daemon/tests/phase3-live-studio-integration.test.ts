@@ -353,6 +353,9 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     const stagedCss = await readFile(path.join(sandboxDir, 'assets', 'main.css'), 'utf8');
     expect(stagedCss).toContain('p {');
     expect(stagedCss).toContain('color: blue');
+    // P2-4: no `class:` candidates and no Tailwind layer signals means no
+    // Tailwind compilation — the custom rule survives but preflight is absent.
+    expect(stagedCss).not.toContain('box-sizing');
     expect((await stat(cargo)).mtimeMs).toBe(warmMtime);
     const sandboxHtml = await preview(index);
     expect(sandboxHtml.status).toBe(200);

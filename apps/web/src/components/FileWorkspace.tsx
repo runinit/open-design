@@ -8653,6 +8653,7 @@ interface WorkspaceTabItemHandlers {
 // Memoized: the strip re-renders on every FileWorkspace state change, but an
 // individual tab only changes when its own label/active/drag props do.
 const RUST_LIVE_PREVIEW_STATUS_REFRESH_MS = 2_000;
+const RUST_LIVE_PREVIEW_STOPPED_REFRESH_MS = 10_000;
 
 // Full-canvas live dev-preview surface for a `rust-live-preview:<projectId>`
 // tab. Presentation-only: it polls the daemon's dev-preview status over HTTP,
@@ -8694,18 +8695,31 @@ function RustLivePreviewTab({
         if (!resp.ok || !body) throw new Error(t('fileViewer.previewUnavailable'));
         setDev(body as DevPreviewStatusResponse);
         setStatusError(undefined);
-        if ((body as DevPreviewStatusResponse).active) {
-          timeout = setTimeout(() => void refresh(), RUST_LIVE_PREVIEW_STATUS_REFRESH_MS);
-        }
+        // Keep polling on a relaxed cadence while stopped so starting the
+        // server from the dialog updates this open tab on its own.
+        timeout = setTimeout(() => void refresh(), (body as DevPreviewStatusResponse).active
+          ? RUST_LIVE_PREVIEW_STATUS_REFRESH_MS
+          : RUST_LIVE_PREVIEW_STOPPED_REFRESH_MS);
       } catch (error) {
         if (signal.aborted) return;
         setStatusError(error instanceof Error ? error.message : String(error));
       }
     }
     void refresh();
+    const recheck = () => {
+      clearTimeout(timeout);
+      void refresh();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') recheck();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', recheck);
     return () => {
       controller.abort();
       clearTimeout(timeout);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', recheck);
     };
   }, [root, reloadKey, t, workspaceContext]);
 
@@ -8735,12 +8749,23 @@ function RustLivePreviewTab({
     setStopping(true);
     try {
       const scope = workspaceContext ? workspaceProjectHeaders(workspaceContext) : {};
-      await fetch(`${root}/dev-preview/stop`, {
+      const resp = await fetch(`${root}/dev-preview/stop`, {
         method: 'POST',
         headers: { ...scope, 'Content-Type': 'application/json' },
         body: '{}',
       });
+      // A failed stop (403, daemon error) must surface instead of silently
+      // re-rendering the stale running state; the error stays until the next
+      // successful refresh clears it.
+      if (!resp.ok) {
+        setStatusError(t('fileViewer.previewUnavailable'));
+        return;
+      }
+      setStatusError(undefined);
       setReloadKey((n) => n + 1);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      setStatusError(error instanceof Error ? error.message : String(error));
     } finally {
       setStopping(false);
     }
@@ -8751,7 +8776,7 @@ function RustLivePreviewTab({
       <div className="viewer-toolbar">
         <div className="viewer-toolbar-left">
           <span className="viewer-meta" role="status">
-            {t(`rustPreview.status.${session?.status ?? 'stopped'}`)}
+            {statusError ?? t(`rustPreview.status.${session?.status ?? 'stopped'}`)}
           </span>
         </div>
         <div className="viewer-toolbar-actions">

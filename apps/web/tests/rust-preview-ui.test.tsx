@@ -314,6 +314,30 @@ describe('one-click Dioxus preview for plain .rs files', () => {
     expect(await screen.findByText(/println!/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Preview in Dioxus' })).toBeNull();
   });
+
+  it('never mounts the Dioxus viewer for the next file when switching away mid-preview', async () => {
+    const fetch = mockFetch((path) => {
+      if (path.includes('/dioxus-sandbox/latest')) return json({ available: false });
+      if (path.endsWith('/build')) return json({ ok: true, previewUrl });
+      if (path === '/api/preview/isolation') return json(isolation);
+      return new Response(rsxSource);
+    });
+    const view = render(<FileViewer projectId={projectId} projectKind="prototype"
+      file={{ name: 'Badge.rs', kind: 'code', mime: 'text/plain', size: rsxSource.length, mtime: 1 }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Preview in Dioxus' }));
+    await screen.findByTestId('dioxus-component-preview-frame');
+    const buildsBefore = fetch.mock.calls.filter(([path]) => String(path).endsWith('/dioxus-sandbox/build'));
+    expect(buildsBefore.length).toBeGreaterThan(0);
+    view.rerender(<FileViewer projectId={projectId} projectKind="prototype"
+      file={{ name: 'Other.rs', kind: 'code', mime: 'text/plain', size: rsxSource.length, mtime: 2 }} />);
+    // The code view returns immediately; no viewer mounts for Other.rs on any render.
+    expect(await screen.findByRole('button', { name: 'Preview in Dioxus' })).toBeTruthy();
+    expect(screen.queryByTestId('dioxus-component-preview-frame')).toBeNull();
+    await act(async () => {});
+    expect(fetch.mock.calls.filter(([path]) => String(path).endsWith('/dioxus-sandbox/build')))
+      .toHaveLength(buildsBefore.length);
+    expect(fetch.mock.calls.some(([path]) => String(path).includes('entry=Other.rs'))).toBe(false);
+  });
 });
 
 describe('RustPreviewPanel Open in Canvas', () => {
