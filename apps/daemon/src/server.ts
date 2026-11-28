@@ -2053,6 +2053,10 @@ const LANGFUSE_TERMINAL_FALLBACK_DELAY_MS = 15_000;
 // head to validate a complete `<question-form>` block, which a clarification
 // turn emits near the top.
 const ASK_USER_SCAN_CAP = 256 * 1024;
+// Total budget for the active design-system stylesheets (`tokens.css` +
+// `tailwind-v4.css`) auto-bundled into warm Dioxus sandbox previews. Mirrors
+// the auto-discovered project CSS budget in routes/dioxus-sandbox.ts.
+const MAX_DIOXUS_SANDBOX_DESIGN_SYSTEM_CSS_BYTES = 256 * 1024;
 
 // Fold per-run work-completeness signals off the agent event stream (#1247 /
 // #1060). Invoked for EVERY agent event via the single emitAgentEvent choke
@@ -9671,6 +9675,28 @@ export async function startServer({
     projectFiles: projectFileDeps,
     authorizeProjectRequest,
     isDaemonShuttingDown: () => daemonShuttingDown,
+    // Active design-system layer for sandbox previews: tokens + Tailwind v4
+    // companion, bounded like auto-discovered project CSS. Missing files,
+    // over-budget layers, and read errors degrade to no design-system layer
+    // instead of failing the build.
+    readDesignSystemCss: async (designSystemId: string) => {
+      try {
+        const layers: string[] = [];
+        let remaining = MAX_DIOXUS_SANDBOX_DESIGN_SYSTEM_CSS_BYTES;
+        for (const file of ['tokens.css', 'tailwind-v4.css']) {
+          if (remaining <= 0) break;
+          const found = await readAvailableDesignSystemStaticFile(designSystemId, file);
+          if (!found || found.bytes.length > remaining) continue;
+          const text = found.bytes.toString('utf8');
+          if (!text.trim()) continue;
+          layers.push(text);
+          remaining -= found.bytes.length;
+        }
+        return layers.length ? layers.join('\n') : null;
+      } catch {
+        return null;
+      }
+    },
   });
   registerRustPreviewBridgeRoutes(app, {
     db,

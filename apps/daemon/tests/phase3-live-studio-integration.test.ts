@@ -347,7 +347,12 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
     expect(cliLatest.bundleId).not.toBe(built.bundleId);
     expect(cliLatest.entry).toBeUndefined();
     expect(await runCli(['dioxus-sandbox', 'latest', studioId, '--entry', 'Missing.rs'])).toEqual({ available: false });
-    expect(await readFile(path.join(sandboxDir, 'assets', 'main.css'), 'utf8')).toBe(css);
+    // Phase 5 E1 stages the compiled sandbox stylesheet (base reset + Tailwind
+    // layers + custom CSS), not the raw custom CSS, so match the custom rule
+    // instead of the exact staged bytes.
+    const stagedCss = await readFile(path.join(sandboxDir, 'assets', 'main.css'), 'utf8');
+    expect(stagedCss).toContain('p {');
+    expect(stagedCss).toContain('color: blue');
     expect((await stat(cargo)).mtimeMs).toBe(warmMtime);
     const sandboxHtml = await preview(index);
     expect(sandboxHtml.status).toBe(200);
@@ -360,6 +365,26 @@ it('runs the live dev server, warm Dioxus artifact and native Rust previews thro
         'content-type': 'application/wasm', 'document-isolation-policy': 'isolate-and-credentialless',
       }, bytes: wasm,
     });
+
+    // Phase 5 E4: project stylesheets plus Tailwind utilities in the staged
+    // source reach the published bundle through the real compiler, and the
+    // preview endpoint serves them as `assets/od-sandbox.css`.
+    await writeProjectFile(studio, 'tokens.css',
+      ':root { --phase3-project-token: #7c3aed; }\n.project-token-rule { color: var(--phase3-project-token); }');
+    await writeProjectFile(studio, 'Styled.rs',
+      'rsx! { div { class: "flex items-center gap-4 p-6", p { "Phase 3 card styled" } } }');
+    const styled = await expectJson<Extract<DioxusSandboxBuildResponse, { ok: true }>>(
+      await post(buildPath, { entry: 'Styled.rs' }));
+    const styledCss = await preview(styled.previewUrl.replace('index.html', 'assets/od-sandbox.css'));
+    expect(styledCss.status).toBe(200);
+    expect(styledCss.headers['content-type']).toContain('text/css');
+    const styledCssText = styledCss.bytes.toString();
+    expect(styledCssText).toContain('.flex');
+    expect(styledCssText).toContain('.items-center');
+    expect(styledCssText).toContain('.gap-4');
+    expect(styledCssText).toContain('.p-6');
+    expect(styledCssText).toContain('--phase3-project-token');
+    expect(styledCssText).toContain('.project-token-rule');
 
     const tui = await project('phase3-tui', { 'Cargo.toml': '[dependencies]\nratatui = "*"' });
     const native = await project('phase3-gpui', { 'Cargo.toml': '[dependencies]\ngpui = "*"' });
