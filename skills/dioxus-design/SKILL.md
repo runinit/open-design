@@ -25,6 +25,14 @@ Use this skill to build or refine Dioxus Web, Desktop, Mobile, or Fullstack UI; 
 5. **Keep the UI portable.** Share layout and styles across browser WASM and Desktop's WRY webview; test the actual webview's CSS and font support. Keep browser-only APIs in web adapters (gate WASM-only calls with `#[cfg(target_arch = "wasm32")]` and the web feature if the crate has other WASM targets), and keep window management in a native adapter. Limit window dragging to a dedicated non-interactive region. On mobile, honor safe-area insets and software keyboards; never require hover or a desktop shortcut to finish a task.
 6. **Verify with real content.** Check narrow and wide layouts, zoom, keyboard-only flows, reduced motion, and long or RTL text. Confirm alignment, type hierarchy, control states, and fallbacks in each requested renderer.
 
+## Studio live preview
+
+Optionally ship a sibling `.artifact.json` (`kind:
+"dioxus-component"`, `renderer: "dioxus-component"`, `exports:
+["rs", "html", "zip"]`) so the component previews in Studio's
+warm Dioxus sandbox, which auto-injects Tailwind v4 utilities
+plus the active design-system tokens.
+
 ## References
 
 - Read [RSX patterns](references/rsx-patterns.md) when authoring components, props, signals, routing, or assets, or preparing a web preview build.

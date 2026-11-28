@@ -39,6 +39,17 @@ project-cwd/
 walk respects the runner's `budgetMs` option (default 60s) so
 large monorepos don't burn an entire run on import.
 
+## Cargo/Rust repositories
+
+Detect `Cargo.toml` (including `[workspace]` members) as the
+manifest alongside `package.json`. Framework evidence comes from
+crate deps: `dioxus`, `leptos`, `slint`, `iced`, `gpui`, `egui`,
+`freya`, `makepad`, `ratatui`. Skip `target/` (Cargo-only build
+output) the same way `node_modules` is skipped. Index `.rs` /
+`.toml` / `.slint` / `.wgsl` files; record `use` / `mod` edges
+plus Slint `import` edges, and detect routes from `dioxus-router`
+/ `leptos-router` route definitions.
+
 ## Convergence
 
 The atom completes when `code/index.json` exists and contains at
@@ -47,7 +58,8 @@ user re-imports.
 
 ## Anti-patterns the prompt fragment forbids
 
-- Walking node_modules / .git / .next / dist / build (record in
+- Walking node_modules / .git / .next / dist / build — plus
+  `target/` in Cargo repos (record in
   `code/index.json.skipped[]` with reason).
 - Inferring a framework from a single file; require at least
   `package.json`'s declared dep + a build-config presence

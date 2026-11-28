@@ -44,4 +44,5 @@ A plugin built on this scenario typically declares `od.inputs`:
   - `repoPath` (string, required): pulled from `od project import`.
   - `targetStack` (form): collected by `rewrite-plan`.
   - `testCommand` / `buildCommand` (string, optional): overrides
-    the inferred package.json scripts in the `build-test` atom.
+    the inferred package.json scripts (or `Cargo.toml` /
+    `Dioxus.toml` for Cargo repos) in the `build-test` atom.

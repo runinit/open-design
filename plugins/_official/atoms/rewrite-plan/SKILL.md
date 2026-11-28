@@ -39,6 +39,14 @@ files belong to a single component vs. shared infrastructure";
 `patch-edit` refuses to touch a `shell`-tier file unless the
 matching step has `risk: 'high'` and the user explicitly confirmed.
 
+## Rust ownership tiers
+
+For Cargo repos, classify: `Cargo.toml`, `Dioxus.toml`,
+`Trunk.toml`, `main.rs`, `lib.rs`, `app.rs`, `theme.rs`,
+`app.slint` → `shell`; `views/` / `pages/` / `routes/` /
+`screens/` → `route`; `components/` `.rs` / `.slint` files →
+`leaf`. Shared theme / state modules stay `shared`.
+
 ## Convergence
 
 The atom completes when `plan.md` is non-empty AND `steps.json`
