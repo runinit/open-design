@@ -5,6 +5,7 @@ import type { Express, Response } from 'express';
 import type { DioxusSandboxBuildRequest, DioxusSandboxBuildResponse, DioxusSandboxLatestResponse } from '@open-design/contracts';
 import { pathContains } from '@open-design/platform';
 import type { AuthorizeProjectRequest } from '../collab/project-request-authority.js';
+import { compileDioxusSandboxCss } from '../dioxus-sandbox-css.js';
 import {
   buildDioxusSandbox,
   getDioxusSandboxLatestBundle,
@@ -28,14 +29,16 @@ const MAX_ARTIFACT_BYTES = 1024 * 1024;
 
 export interface RegisterDioxusSandboxRoutesDeps extends RouteDeps<'db'> {
   paths: Pick<PathDeps, 'RUNTIME_DATA_DIR' | 'PROJECTS_DIR'>;
-  projectStore: { getProject: (db: RouteDeps<'db'>['db'], projectId: string) => { metadata?: unknown } | null | undefined };
+  projectStore: { getProject: (db: RouteDeps<'db'>['db'], projectId: string) => { metadata?: unknown; designSystemId?: unknown } | null | undefined };
   projectFiles: {
     /** Use the project resolver, including imported-folder visibility and realpath checks. */
-    resolveProjectFilePath: (projectsRoot: string, projectId: string, entry: string, metadata?: unknown) => Promise<{ filePath: string }>;
+    resolveProjectFilePath: (projectsRoot: string, projectId: string, entry: string, metadata?: unknown) => Promise<{ filePath: string; size?: number }>;
   };
   authorizeProjectRequest: AuthorizeProjectRequest;
   isDaemonShuttingDown?: () => boolean;
   buildOptions?: Omit<DioxusSandboxBuildOptions, 'artifact' | 'projectId' | 'release' | 'entry'>;
+  /** Active design-system stylesheet (`tokens.css` + `tailwind-v4.css`); wired by Wave 2 E4. */
+  readDesignSystemCss?: (designSystemId: string) => Promise<string | null>;
 }
 
 function isRelativeFile(file: string): boolean {
@@ -56,24 +59,100 @@ function failureStatus(error: unknown): 400 | 404 | 413 {
   }
 }
 
-async function readRustSource(filePath: string): Promise<string> {
+async function readBoundedTextFile(filePath: string, maxBytes: number, tooLargeMessage: string): Promise<string> {
   const handle = await fs.open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) throw new Error('entry must be a regular Rust source file');
-    if (stat.size > MAX_ARTIFACT_BYTES) throw Object.assign(new Error('Rust source is too large'), { code: 'EFBIG' });
-    const bytes = Buffer.alloc(MAX_ARTIFACT_BYTES + 1);
+    if (!stat.isFile()) throw new Error('expected a regular file');
+    if (stat.size > maxBytes) throw Object.assign(new Error(tooLargeMessage), { code: 'EFBIG' });
+    const bytes = Buffer.alloc(maxBytes + 1);
     let read = 0;
     while (read < bytes.length) {
       const { bytesRead: n } = await handle.read(bytes, read, bytes.length - read, null);
       if (n === 0) break;
       read += n;
     }
-    if (read > MAX_ARTIFACT_BYTES) throw Object.assign(new Error('Rust source is too large'), { code: 'EFBIG' });
+    if (read > maxBytes) throw Object.assign(new Error(tooLargeMessage), { code: 'EFBIG' });
     return bytes.toString('utf8', 0, read);
   } finally {
     await handle.close();
   }
+}
+
+async function readRustSource(filePath: string): Promise<string> {
+  try {
+    return await readBoundedTextFile(filePath, MAX_ARTIFACT_BYTES, 'Rust source is too large');
+  } catch (err) {
+    if (err instanceof Error && err.message === 'expected a regular file') {
+      throw new Error('entry must be a regular Rust source file');
+    }
+    throw err;
+  }
+}
+
+/** Project stylesheets auto-bundled into the sandbox preview, in order. */
+const PROJECT_CSS_CANDIDATES = [
+  'tokens.css',
+  'assets/tokens.css',
+  'assets/tailwind.css',
+  'assets/main.css',
+  'assets/dx-components-theme.css',
+];
+const MAX_PROJECT_CSS_BYTES = 256 * 1024;
+
+function siblingCssForEntry(entry: unknown): string | null {
+  if (typeof entry !== 'string' || !/\.rs$/i.test(entry)) return null;
+  return `${entry.slice(0, -3)}.css`;
+}
+
+type ProjectFileResolver = RegisterDioxusSandboxRoutesDeps['projectFiles']['resolveProjectFilePath'];
+
+/**
+ * Concatenate the project's stylesheets (plus the entry sibling's CSS)
+ * through the symlink-aware resolver. Missing or unreadable files are
+ * skipped and the total is bounded; styling must never fail a preview.
+ */
+async function readAutoProjectCss(
+  resolveProjectFilePath: ProjectFileResolver,
+  projectsRoot: string,
+  projectId: string,
+  metadata: unknown,
+  entry: unknown,
+): Promise<string | null> {
+  const names = [...PROJECT_CSS_CANDIDATES];
+  const sibling = siblingCssForEntry(entry);
+  if (sibling && !names.includes(sibling)) names.push(sibling);
+  const layers: string[] = [];
+  let remaining = MAX_PROJECT_CSS_BYTES;
+  for (const name of names) {
+    if (remaining <= 0) break;
+    let file: { filePath: string; size?: number };
+    try {
+      file = await resolveProjectFilePath(projectsRoot, projectId, name, metadata);
+    } catch {
+      continue;
+    }
+    if (typeof file.size === 'number' && file.size > remaining) continue;
+    try {
+      const css = await readBoundedTextFile(file.filePath, remaining, 'project CSS budget exceeded');
+      if (css.trim()) {
+        layers.push(css);
+        remaining -= Buffer.byteLength(css);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return layers.length ? layers.join('\n') : null;
+}
+
+function activeDesignSystemId(project: { metadata?: unknown; designSystemId?: unknown }): string | null {
+  if (typeof project.designSystemId === 'string' && project.designSystemId.trim()) return project.designSystemId;
+  const metadata = project.metadata as { designSystemId?: unknown } | null | undefined;
+  if (metadata && typeof metadata.designSystemId === 'string' && metadata.designSystemId.trim()) {
+    return metadata.designSystemId;
+  }
+  return null;
 }
 
 /** Test seam: drop all minted preview scopes. */
@@ -205,11 +284,26 @@ export function registerDioxusSandboxRoutes(app: Express, deps: RegisterDioxusSa
     // the in-flight `dx` child instead of compiling for nobody.
     const disconnect = new AbortController();
     res.once('close', () => disconnect.abort());
+    // Auto styling: design-system tokens + project stylesheets + Tailwind v4
+    // utilities for the staged source, compiled into one sandbox stylesheet.
+    // A styling failure degrades to plain layers inside the compiler; a
+    // design-system read failure degrades to no design-system layer.
+    const designSystemId = activeDesignSystemId(project);
+    const designSystemCss = designSystemId && deps.readDesignSystemCss
+      ? await deps.readDesignSystemCss(designSystemId).catch(() => null)
+      : null;
+    const projectCss = await readAutoProjectCss(resolveProjectFilePath, PROJECTS_DIR, projectId, project.metadata, entry);
+    const compiledCss = await compileDioxusSandboxCss({
+      sourceRs: source,
+      designSystemCss,
+      projectCss,
+      customCss: css ?? null,
+    });
     const result = await buildDioxusSandbox(runtimeDataDir, {
       ...deps.buildOptions,
       projectId,
       release: release === true,
-      artifact: { sourceRs: source, ...(css === undefined ? {} : { css }) },
+      artifact: { sourceRs: source, css: compiledCss },
       // Only a bundle compiled from the file itself is that entry's preview.
       ...(sourceRs === undefined && entry !== undefined ? { entry } : {}),
       signal: disconnect.signal,

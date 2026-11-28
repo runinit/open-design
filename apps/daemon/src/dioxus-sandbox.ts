@@ -9,6 +9,7 @@ import {
   captureProcessSnapshot, isProcessAlive, isProcessGroupAlive, pathContains, readProcessIdentities,
   selectOwnedProcessTree, stopProcesses, terminateProcessGroup,
 } from '@open-design/platform';
+import { DIOXUS_SANDBOX_BASE_CSS } from './dioxus-sandbox-css.js';
 
 const CRATE = 'od_dioxus_sandbox';
 const TEMPLATE = '# OpenDesign Dioxus sandbox template v1';
@@ -20,7 +21,7 @@ const WARMUP_TIMEOUT_MS = 600_000;
 const WARMUP_MARKER_PREFIX = '.od-warmup-';
 const MAX_RETAINED_BUNDLES = 16;
 const MAX_LOG_BYTES = 64 * 1024;
-const DEFAULT_CSS = ':root { color-scheme: light dark; font-family: system-ui, sans-serif; }\nbody { margin: 0; }\n';
+const DEFAULT_CSS = DIOXUS_SANDBOX_BASE_CSS;
 const PLACEHOLDER = 'rsx! { p { "Build a Dioxus component to preview it here." } }';
 
 export interface DioxusSandboxOptions {
@@ -736,8 +737,15 @@ export async function buildOsSandboxedSpawn(
   }
   const subpath = (p: string) => `(subpath ${JSON.stringify(p)})`;
   const readOnly = ['/usr', '/bin', '/System', '/Library', ...mounts.map(({ source }) => source)];
+  // Item #7: the macOS toolchain needs mach lookups, metadata stats, and
+  // reads of the system databases; $HOME and ~/.cargo credentials stay
+  // denied via `(deny default)`. Real macOS end-to-end validation still
+  // requires running on a macOS host.
   const profile = [...SEATBELT_BASE,
+    '(allow mach-lookup)',
+    '(allow file-read-metadata)',
     `(allow file-read* ${[...new Set([...readOnly, sandboxDir])].map(subpath).join(' ')} (literal "/dev/null") (literal "/dev/urandom"))`,
+    '(allow file-read* (subpath "/private/var/db") (subpath "/private/etc") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))',
     `(allow file-write* ${subpath(sandboxDir)} (literal "/dev/null"))`,
   ].join('\n');
   return { bin: 'sandbox-exec', cwd: sandboxDir, env: isolatedEnv, args: ['-p', profile, dx, ...args] };
