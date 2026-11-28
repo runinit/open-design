@@ -28,6 +28,8 @@ devloop's `until` evaluator reads.
 | next | `pnpm typecheck` | `pnpm test` |
 | vite | `pnpm typecheck` | `pnpm test` |
 | remix | `pnpm typecheck` | `pnpm test` |
+| dioxus | `dx check` (fallback: `cargo check --all-targets`) | `cargo test` |
+| rust / cargo | `cargo check --all-targets` | `cargo test` |
 | custom | (read from `package.json.scripts`) | (read from `package.json.scripts`) |
 
 ## Output

@@ -18,6 +18,14 @@ Use this plugin when the user wants an accepted prototype handed off to a Dioxus
 6. If the requested kit is rust-ui or dioxus-primitives, inspect the installed components or the version-matched source before choosing imports and props. Use the kit's accessible dialog, tabs, select and tooltip patterns where available. Prefer native buttons and inputs over inventing missing kit APIs. Preserve keyboard behavior and focus restoration, and record any native fallbacks.
 7. Deliver Rust modules, the styles and assets they reference, and handoff notes. In an existing Rust workspace, run `dx check` if the installed CLI supports it or `cargo check` with the target app's actual package, renderer features and target. For Web + Desktop check both configurations separately when tooling permits. Record exactly what passed or could not run. If no compatible app is available, document precise file placement, dependency versions and features in `Cargo.toml`, applicable `Dioxus.toml` settings, the assets and CSS build steps, and the checks the integrator should run. Leave the accepted source intact.
 
+## Studio live preview
+
+Optionally ship a sibling `.artifact.json` (`kind:
+"dioxus-component"`, `renderer: "dioxus-component"`, `exports:
+["rs", "html", "zip"]`) so the handoff previews in Studio's warm
+Dioxus sandbox, which auto-injects Tailwind v4 utilities plus the
+active design-system tokens.
+
 ## Quality bar
 
 - No JSX `className`, `onClick`, `htmlFor` or `{...props}` in RSX.

@@ -44,6 +44,14 @@ Each token entry carries:
 `sources[]` and `usage[]` are the audit trail `token-map.unmatched.json`
 references when a target token can't be found.
 
+## Rust / Slint sources
+
+Extract color tokens from `.rs` and `.slint` files too: GPUI
+`rgb()` / `rgba()` / `hsla()`, Iced `Color::from_rgb*` / `color!`,
+egui `Color32::from_*`, and Slint `Palette` entries / `property
+<color>` declarations. Record each with its file:line source so
+`token-map` can crosswalk them like CSS evidence.
+
 ## Convergence
 
 The atom completes when `code/tokens.json` exists. Empty token bags
