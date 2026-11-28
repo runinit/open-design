@@ -19,6 +19,11 @@ interface Props {
   viewerOnly?: boolean;
   onClose: () => void;
   onOpenTerminalTab: (sessionId: string) => void;
+  /**
+   * Open the running dev preview as a full-canvas workspace tab. Called with
+   * the session's proxy base path; the dialog closes right after.
+   */
+  onOpenLivePreviewTab?: (previewPath: string) => void;
 }
 
 class RustPreviewRequestError extends Error {
@@ -35,7 +40,7 @@ const statusNotice: CSSProperties = {
   borderRadius: 'var(--radius)', color: 'var(--text-muted)', overflowWrap: 'anywhere',
 };
 
-export function RustPreviewPanel({ projectId, workspaceContext, viewerOnly, onClose, onOpenTerminalTab }: Props) {
+export function RustPreviewPanel({ projectId, workspaceContext, viewerOnly, onClose, onOpenTerminalTab, onOpenLivePreviewTab }: Props) {
   const t = useT();
   const root = `/api/projects/${encodeURIComponent(projectId)}`;
   const [capabilities, setCapabilities] = useState<RustPreviewCapabilities>();
@@ -192,6 +197,16 @@ export function RustPreviewPanel({ projectId, workspaceContext, viewerOnly, onCl
                     })}
                   >
                     {t(dev?.active ? 'rustPreview.stop' : 'rustPreview.start')}
+                  </Button>
+                ) : null}
+                {running && session && onOpenLivePreviewTab ? (
+                  <Button
+                    onClick={() => {
+                      onOpenLivePreviewTab(session.proxyBasePath);
+                      onClose();
+                    }}
+                  >
+                    {t('rustPreview.openInCanvas')}
                   </Button>
                 ) : null}
               </div>

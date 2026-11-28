@@ -70,7 +70,7 @@ export function DesignSystemsSection({
     local: ['settings.designSystemsProjectPath', '/path/to/project', 'settings.designSystemsImportProject'],
     github: ['settings.designSystemsGithubUrl', 'https://github.com/owner/repo', 'settings.designSystemsImportGithub'],
     shadcn: ['settings.designSystemsShadcnReference', 'shadcn/ui/theme-zinc', 'settings.designSystemsImportShadcn'],
-    'rust-ui': ['settings.designSystemsRustUiReference', 'rust-ui:button / DioxusLabs/components/button', 'settings.designSystemsImportRustUi'],
+    'rust-ui': ['settings.designSystemsRustUiReference', 'rust-ui:button / DioxusLabs/dioxus-components/button', 'settings.designSystemsImportRustUi'],
   } as const;
   const [importLabel, importPlaceholder, importSubmit] = importCopy[importSource];
   const importReferenceId = useId();

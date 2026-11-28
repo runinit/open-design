@@ -187,6 +187,16 @@ describe('DesignSystemsSection rename (issue #2811)', () => {
     expect(buttons[0]!.className).toBe('');
   });
 
+  it('points the rust-ui placeholder at DioxusLabs/dioxus-components', async () => {
+    render(<DesignSystemsSection cfg={cfg} setCfg={() => {}} />);
+    await screen.findByText('Linear');
+    fireEvent.click(screen.getByRole('button', { name: 'rust-ui' }));
+    expect(screen.getByRole('textbox', { name: 'rust-ui registry reference' })).toHaveAttribute(
+      'placeholder',
+      'rust-ui:button / DioxusLabs/dioxus-components/button',
+    );
+  });
+
   it('keeps segmented control columns in sync with rendered buttons', async () => {
     render(<DesignSystemsSection cfg={cfg} setCfg={() => {}} />);
 
