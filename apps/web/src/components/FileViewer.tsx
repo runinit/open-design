@@ -905,16 +905,19 @@ function markdownCodeBlockLanguage(content: string): MarkdownCodeLanguage | null
     py: { lang: 'python', label: 'Python' },
     python: { lang: 'python', label: 'Python' },
     rb: { lang: 'ruby', label: 'Ruby' },
+    rs: { lang: 'rust', label: 'Rust' },
     ruby: { lang: 'ruby', label: 'Ruby' },
     rust: { lang: 'rust', label: 'Rust' },
     shell: { lang: 'shell', label: 'Shell' },
     sh: { lang: 'shell', label: 'Shell' },
+    slint: { lang: 'css', label: 'Slint' },
     sql: { lang: 'sql', label: 'SQL' },
     swift: { lang: 'swift', label: 'Swift' },
     toml: { lang: 'toml', label: 'TOML' },
     ts: { lang: 'typescript', label: 'TS' },
     tsx: { lang: 'tsx', label: 'TSX' },
     typescript: { lang: 'typescript', label: 'TS' },
+    wgsl: { lang: 'wgsl', label: 'WGSL' },
     xml: { lang: 'xml', label: 'XML' },
     yaml: { lang: 'yaml', label: 'YAML' },
     yml: { lang: 'yaml', label: 'YAML' },
@@ -7151,6 +7154,18 @@ function ReactComponentViewer({
   );
 }
 
+/**
+ * True when a plain `.rs` code file looks like a Dioxus component worth
+ * offering a one-click sandbox preview for: an `rsx!` invocation or a
+ * `#[component]` attribute (optionally fully qualified). Files already
+ * matched to `DioxusComponentRenderer` via `.artifact.json` never reach the
+ * callers of this helper — they render `DioxusComponentViewer` directly.
+ */
+export function looksLikeDioxusComponentSource(fileName: string, source: string | null): boolean {
+  if (!/\.rs$/i.test(fileName) || !source) return false;
+  return /\brsx!\s*\{|#\[(?:dioxus::prelude::)?component\]/.test(source);
+}
+
 type DioxusBuildState =
   | { status: 'idle' }
   | { status: 'building' }
@@ -7172,9 +7187,15 @@ type DioxusBuildState =
 function DioxusComponentViewer({
   projectId,
   file,
+  onBackToCode,
 }: {
   projectId: string;
   file: ProjectFile;
+  /**
+   * Provided only when the viewer was entered from a plain code view via the
+   * one-click "Preview in Dioxus" affordance; renders a back toggle to it.
+   */
+  onBackToCode?: () => void;
 }) {
   const t = useT();
   const { workspaceContext } = useProjectCollabContext();
@@ -7299,6 +7320,17 @@ function DioxusComponentViewer({
     <div className="viewer dioxus-component-viewer">
       <div className="viewer-toolbar">
         <div className="viewer-toolbar-left">
+          {onBackToCode ? (
+            <button
+              type="button"
+              className="viewer-action"
+              onClick={onBackToCode}
+              title={t('rustPreview.backToCode')}
+            >
+              <Icon name="arrow-left" size={13} />
+              <span>{t('rustPreview.backToCode')}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="icon-only od-tooltip"
@@ -20031,6 +20063,10 @@ function TextViewer({
   const [text, setText] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [dioxusPreview, setDioxusPreview] = useState(false);
+  useEffect(() => {
+    setDioxusPreview(false);
+  }, [projectId, file.name]);
   useEffect(() => {
     setText(null);
     let cancelled = false;
@@ -20071,12 +20107,36 @@ function TextViewer({
     [file.name, file.mime, text],
   );
   const lineCount = displayText ? displayText.split('\n').length : 0;
+  // One-click sandbox preview for ANY `rsx!` / `#[component]` `.rs` file,
+  // even without a `.artifact.json` manifest (those render
+  // `DioxusComponentViewer` directly and never reach this viewer).
+  const canPreviewInDioxus = looksLikeDioxusComponentSource(file.name, text);
+  if (dioxusPreview && canPreviewInDioxus) {
+    return (
+      <DioxusComponentViewer
+        projectId={projectId}
+        file={file}
+        onBackToCode={() => setDioxusPreview(false)}
+      />
+    );
+  }
 
   return (
     <div className="viewer text-viewer">
       <div className="viewer-toolbar">
         <div className="viewer-toolbar-left" />
         <div className="viewer-toolbar-actions">
+          {canPreviewInDioxus ? (
+            <button
+              type="button"
+              className="viewer-action"
+              onClick={() => setDioxusPreview(true)}
+              title={t('rustPreview.previewInDioxus')}
+            >
+              <Icon name="eye" size={13} />
+              <span>{t('rustPreview.previewInDioxus')}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="viewer-action"

@@ -68,6 +68,7 @@ import {
 import { latestTodosFromEvents, type TodoItem } from '../runtime/todos';
 import { deliverableSlideNavForActiveFile, isSlideNavDeliverableNow } from '../runtime/slide-nav';
 import { buildSrcdoc } from '../runtime/srcdoc';
+import { resolvePoweredPreviewUrl } from '../runtime/powered-preview';
 import { removeSpeakerNotesFromHtml } from '../runtime/speaker-notes';
 import { useDesignKit, hostnameOf, type KitColor } from '../runtime/design-kit';
 import { useKitModuleUpload } from '../runtime/kit-upload';
@@ -75,6 +76,8 @@ import {
   appendResourceQuery,
   currentWorkspaceAccountGeneration,
   workspaceIdentityCacheKey,
+  workspaceProjectHeaders,
+  workspaceResourceUrl,
 } from '../collab/workspace-identity';
 import {
   DesignKitView,
@@ -108,6 +111,7 @@ import {
 import {
   resolveLocalizedText,
   type ChatSessionMode,
+  type DevPreviewStatusResponse,
   type InstalledPluginRecord,
   type LocalizedText,
   type WorkspaceCollabContext,
@@ -131,7 +135,7 @@ import {
 import type { PluginFolderAgentAction } from './design-files/pluginFolderActions';
 import { designSystemGithubEvidenceState, repoConnectCopy } from './design-system-github-evidence';
 import { APP_CHROME_FILE_ACTIONS_ID } from './AppChromeHeader';
-import { FileViewer, LiveArtifactViewer } from './FileViewer';
+import { FileViewer, LiveArtifactViewer, POWERED_PREVIEW_ALLOW, POWERED_PREVIEW_SANDBOX } from './FileViewer';
 import { useIframeKeepAlivePool } from './IframeKeepAlivePool';
 import { Icon, type IconName } from './Icon';
 import { projectIsSharedWithWorkspace } from '../collab/project-shared-status';
@@ -489,6 +493,22 @@ function shouldKeepCurrentSketchState(
 
 export const DESIGN_FILES_TAB = '__design_files__';
 export const DESIGN_SYSTEM_TAB = '__design_system__';
+
+// Full-canvas live dev-preview tab convention. A
+// `rust-live-preview:<projectId>` tab mounts a full-height iframe of the
+// project's running Rust/WASM dev server (proxied through the daemon) with
+// the preview bridge enabled, matching the HTML preview / terminal tabs.
+const RUST_LIVE_PREVIEW_TAB_PREFIX = 'rust-live-preview:';
+
+/** Tab id for the full-canvas live dev-preview surface of a project. */
+export function rustLivePreviewTabId(projectId: string): string {
+  return `${RUST_LIVE_PREVIEW_TAB_PREFIX}${projectId}`;
+}
+
+export function isRustLivePreviewTabId(tabId: string): boolean {
+  return tabId.startsWith(RUST_LIVE_PREVIEW_TAB_PREFIX)
+    && tabId.length > RUST_LIVE_PREVIEW_TAB_PREFIX.length;
+}
 
 // Module-level default so a caller that omits `previewComments` doesn't mint
 // a fresh [] every render — that identity feeds the memoized FileViewer.
@@ -3468,6 +3488,7 @@ export function FileWorkspace({
     || (isBrowserTabId(activeTab) && browserTabs.some((tab) => tab.id === activeTab))
     || isTerminalTabId(activeTab)
     || (isSideChatTabId(activeTab) && Boolean(chatConfig) && Boolean(chatAgentsById))
+    || isRustLivePreviewTabId(activeTab)
     || activeLiveArtifact !== null
     || activeFile !== null;
   // A persisted file tab can outlive its file. The tab strip hides that stale
@@ -4212,8 +4233,9 @@ export function FileWorkspace({
             const kind = liveArtifact ? 'live-artifact' : onDisk?.kind ?? (isSketchName(name) ? 'sketch' : 'text');
             const isTerminal = isTerminalTabId(name);
             const isSideChat = isSideChatTabId(name);
-            // Terminal and side-chat tabs are not files: give them a friendly
-            // label + glyph instead of the raw `terminal:<id>` / `chat:<id>` id.
+            const isLivePreview = isRustLivePreviewTabId(name);
+            // Terminal, side-chat, and live-preview tabs are not files: give
+            // them a friendly label + glyph instead of the raw tab id.
             let label: string;
             if (isTerminal) {
               // Number multiple terminals so the tabs stay distinguishable.
@@ -4227,6 +4249,8 @@ export function FileWorkspace({
                 (c) => c.id === conversationIdFromSideChatTabId(name),
               );
               label = conv?.title?.trim() || t('workspace.sideChatDefaultTitle');
+            } else if (isLivePreview) {
+              label = t('rustPreview.devTitle');
             } else {
               label = `${liveArtifact?.title ?? name}${dirtyMark}`;
             }
@@ -4234,14 +4258,16 @@ export function FileWorkspace({
               ? 'terminal'
               : isSideChat
                 ? 'comment'
-                : undefined;
+                : isLivePreview
+                  ? 'play'
+                  : undefined;
             const handlers = tabHandlersFor(name);
             // The sync badge only makes sense on a real design-file tab: a
-            // terminal / side-chat tab has no on-disk content to sync, and a
-            // live artifact is baked output, not the source file being pulled
-            // or published.
+            // terminal / side-chat / live-preview tab has no on-disk content
+            // to sync, and a live artifact is baked output, not the source
+            // file being pulled or published.
             const tabSyncBadge =
-              fileSyncBadge && !isTerminal && !isSideChat && !liveArtifact
+              fileSyncBadge && !isTerminal && !isSideChat && !isLivePreview && !liveArtifact
                 ? fileSyncBadge
                 : null;
             return (
@@ -4325,6 +4351,9 @@ export function FileWorkspace({
           onOpenTerminalTab={(sessionId) => {
             setRustPreviewOpen(false);
             openFile(`terminal:${sessionId}`, { forcePersist: true });
+          }}
+          onOpenLivePreviewTab={() => {
+            openFile(rustLivePreviewTabId(projectId), { forcePersist: true });
           }}
         />
       ) : null}
@@ -4700,6 +4729,15 @@ export function FileWorkspace({
             workspaceContext={workspaceContext}
             onClose={() => closeTab(activeTab)}
             onSessionIdChange={handleTerminalSessionChange}
+          />
+        ) : isRustLivePreviewTabId(activeTab) ? (
+          <RustLivePreviewTab
+            key={activeTab}
+            projectId={projectId}
+            workspaceContext={workspaceContext}
+            viewerOnly={viewerOnly}
+            onClose={() => closeTab(activeTab)}
+            onOpenSettings={() => setRustPreviewOpen(true)}
           />
         ) : activeLiveArtifact ? (
           <LiveArtifactViewer
@@ -7133,6 +7171,7 @@ function isPrimaryWorkspaceTab(
     isBrowserTabId(name)
     || isTerminalTabId(name)
     || isSideChatTabId(name)
+    || isRustLivePreviewTabId(name)
     || name === DESIGN_SYSTEM_TAB
   ) {
     return true;
@@ -8613,6 +8652,177 @@ interface WorkspaceTabItemHandlers {
 
 // Memoized: the strip re-renders on every FileWorkspace state change, but an
 // individual tab only changes when its own label/active/drag props do.
+const RUST_LIVE_PREVIEW_STATUS_REFRESH_MS = 2_000;
+
+// Full-canvas live dev-preview surface for a `rust-live-preview:<projectId>`
+// tab. Presentation-only: it polls the daemon's dev-preview status over HTTP,
+// rebases the session's proxy path onto the project's isolated
+// `od-<hash>.localhost` powered origin with the preview bridge enabled, and
+// renders it in a full-height powered iframe with a Reload / Stop / Settings
+// / Close toolbar.
+function RustLivePreviewTab({
+  projectId,
+  workspaceContext,
+  viewerOnly,
+  onClose,
+  onOpenSettings,
+}: {
+  projectId: string;
+  workspaceContext?: WorkspaceCollabContext | null;
+  viewerOnly?: boolean;
+  onClose: () => void;
+  onOpenSettings: () => void;
+}) {
+  const t = useT();
+  const root = `/api/projects/${encodeURIComponent(projectId)}`;
+  const [dev, setDev] = useState<DevPreviewStatusResponse | null>(null);
+  const [frameOrigin, setFrameOrigin] = useState<string | null>();
+  const [reloadKey, setReloadKey] = useState(0);
+  const [stopping, setStopping] = useState(false);
+  const [statusError, setStatusError] = useState<string>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    async function refresh() {
+      try {
+        const headers = workspaceContext ? workspaceProjectHeaders(workspaceContext) : undefined;
+        const resp = await fetch(`${root}/dev-preview/status`, { cache: 'no-store', signal, headers });
+        const body = await resp.json().catch(() => null);
+        if (signal.aborted) return;
+        if (!resp.ok || !body) throw new Error(t('fileViewer.previewUnavailable'));
+        setDev(body as DevPreviewStatusResponse);
+        setStatusError(undefined);
+        if ((body as DevPreviewStatusResponse).active) {
+          timeout = setTimeout(() => void refresh(), RUST_LIVE_PREVIEW_STATUS_REFRESH_MS);
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        setStatusError(error instanceof Error ? error.message : String(error));
+      }
+    }
+    void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timeout);
+    };
+  }, [root, reloadKey, t, workspaceContext]);
+
+  const session = dev?.session ?? null;
+  const running = session?.status === 'running';
+
+  useEffect(() => {
+    if (!running) return;
+    let cancelled = false;
+    // Resolve the project-isolated origin using the normal powered preview
+    // probe; the live app uses its own proxy path instead of a static file URL.
+    void resolvePoweredPreviewUrl(projectId, 'index.html').then((url) => {
+      if (!cancelled) setFrameOrigin(url ? new URL(url).origin : null);
+    });
+    return () => { cancelled = true; };
+  }, [projectId, running, session?.proxyBasePath]);
+
+  const frameSrc = running && frameOrigin && session
+    ? workspaceResourceUrl(
+      appendResourceQuery(`${frameOrigin}${session.proxyBasePath}`, 'odPreviewBridge=1'),
+      workspaceContext,
+    )
+    : null;
+
+  async function stop() {
+    if (viewerOnly || stopping) return;
+    setStopping(true);
+    try {
+      const scope = workspaceContext ? workspaceProjectHeaders(workspaceContext) : {};
+      await fetch(`${root}/dev-preview/stop`, {
+        method: 'POST',
+        headers: { ...scope, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      setReloadKey((n) => n + 1);
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  return (
+    <div className="viewer rust-live-preview-viewer">
+      <div className="viewer-toolbar">
+        <div className="viewer-toolbar-left">
+          <span className="viewer-meta" role="status">
+            {t(`rustPreview.status.${session?.status ?? 'stopped'}`)}
+          </span>
+        </div>
+        <div className="viewer-toolbar-actions">
+          <button
+            type="button"
+            className="viewer-action"
+            onClick={() => setReloadKey((n) => n + 1)}
+            title={t('fileViewer.reload')}
+          >
+            <Icon name="reload" size={13} />
+            <span>{t('fileViewer.reload')}</span>
+          </button>
+          {!viewerOnly ? (
+            <button
+              type="button"
+              className="viewer-action"
+              disabled={!dev?.active || stopping}
+              onClick={() => void stop()}
+              title={t('rustPreview.stop')}
+            >
+              <Icon name="stop" size={13} />
+              <span>{t('rustPreview.stop')}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="viewer-action"
+            onClick={onOpenSettings}
+            title={t('rustPreview.openSettings')}
+          >
+            <Icon name="settings" size={13} />
+            <span>{t('rustPreview.openSettings')}</span>
+          </button>
+          <button
+            type="button"
+            className="viewer-action"
+            onClick={onClose}
+            title={t('common.close')}
+          >
+            <Icon name="close" size={13} />
+            <span>{t('common.close')}</span>
+          </button>
+        </div>
+      </div>
+      <div className="viewer-body">
+        {frameSrc ? (
+          <iframe
+            key={reloadKey}
+            data-testid="rust-live-preview-frame"
+            title={t('rustPreview.devTitle')}
+            sandbox={POWERED_PREVIEW_SANDBOX}
+            allow={POWERED_PREVIEW_ALLOW}
+            src={frameSrc}
+            style={{ width: '100%', height: '100%', border: 0 }}
+          />
+        ) : running && frameOrigin === null ? (
+          <div className="viewer-empty">{t('rustPreview.poweredOriginRequired')}</div>
+        ) : statusError ? (
+          <div className="viewer-empty">{statusError}</div>
+        ) : session?.error ? (
+          <div className="viewer-empty">{session.error}</div>
+        ) : (
+          <div className="viewer-empty" role="status">
+            {dev ? t(`rustPreview.status.${session?.status ?? 'stopped'}`) : t('common.loading')}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const Tab = memo(function Tab({
   label,
   meta,

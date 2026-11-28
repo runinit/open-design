@@ -817,6 +817,10 @@ export interface Dict {
   'rustPreview.poweredOriginRequired': string;
   'rustPreview.notBuiltYet': string;
   'rustPreview.viewSource': string;
+  'rustPreview.previewInDioxus': string;
+  'rustPreview.backToCode': string;
+  'rustPreview.openInCanvas': string;
+  'rustPreview.openSettings': string;
   'settings.designSystemsRustUiReference': string;
   'settings.designSystemsImportRustUi': string;
   'settings.designSystemsSourceShadcn': string;

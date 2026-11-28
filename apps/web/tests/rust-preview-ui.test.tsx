@@ -1,17 +1,19 @@
 // @vitest-environment jsdom
 
 import { webcrypto } from 'node:crypto';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { DevPreviewStatusResponse, RustPreviewCapabilities, RustPreviewSnapshotEntry } from '@open-design/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemsSection } from '../src/components/DesignSystemsSection';
-import { FileViewer } from '../src/components/FileViewer';
-import { FileWorkspace } from '../src/components/FileWorkspace';
+import { FileViewer, looksLikeDioxusComponentSource } from '../src/components/FileViewer';
+import { FileWorkspace, isRustLivePreviewTabId, rustLivePreviewTabId } from '../src/components/FileWorkspace';
 import { RustPreviewPanel } from '../src/components/workspace/RustPreviewPanel';
 import { I18nProvider } from '../src/i18n';
 import { __resetDioxusPreviewCache } from '../src/runtime/dioxus-preview';
 import { __resetPreviewIsolationCache } from '../src/runtime/powered-preview';
-import type { AppConfig, ProjectFile } from '../src/types';
+import { highlightCode, resolveHighlightLanguage } from '../src/runtime/shiki';
+import type { AppConfig, OpenTabsState, ProjectFile } from '../src/types';
 
 vi.mock('../src/components/workspace/TerminalViewer', () => ({
   TerminalViewer: ({ terminalId }: { terminalId: string }) => <div>Attached to {terminalId}</div>,
@@ -266,6 +268,205 @@ describe('Dioxus FileViewer', () => {
     expect(screen.queryByTestId('dioxus-component-preview-frame')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '查看源代码' }));
     expect(await screen.findByText('fn app() {}')).toBeTruthy();
+  });
+});
+
+describe('looksLikeDioxusComponentSource', () => {
+  it.each([
+    ['rsx invocation', 'Card.rs', 'pub fn Card() -> Element {\n  rsx! { div { "hi" } }\n}', true],
+    ['component attribute', 'app.rs', '#[component]\nfn App() -> Element { rsx! {} }', true],
+    ['qualified component attribute', 'app.rs', '#[dioxus::prelude::component]\nfn App() -> Element { todo!() }', true],
+    ['plain Rust', 'main.rs', 'fn main() { println!("hi"); }', false],
+    ['rsx macro without braces', 'lib.rs', 'let x = rsx!(1);', false],
+    ['missing source', 'Card.rs', null, false],
+    ['non-Rust file', 'Card.tsx', 'rsx! { div {} }', false],
+  ])('%s', (_label, fileName, source, expected) => {
+    expect(looksLikeDioxusComponentSource(fileName as string, source as string | null)).toBe(expected);
+  });
+});
+
+describe('one-click Dioxus preview for plain .rs files', () => {
+  const rsxSource = 'use dioxus::prelude::*;\n\n#[component]\nfn Badge() -> Element {\n  rsx! { span { "new" } }\n}';
+
+  it('toggles a plain rsx! .rs file into the Dioxus sandbox viewer and back to code', async () => {
+    const fetch = mockFetch((path) => {
+      if (path.includes('/dioxus-sandbox/latest')) return json({ available: false });
+      if (path.endsWith('/build')) return json({ ok: true, previewUrl });
+      if (path === '/api/preview/isolation') return json(isolation);
+      return new Response(rsxSource);
+    });
+    render(<FileViewer projectId={projectId} projectKind="prototype"
+      file={{ name: 'Badge.rs', kind: 'code', mime: 'text/plain', size: rsxSource.length, mtime: 1 }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Preview in Dioxus' }));
+    const frame = await screen.findByTestId('dioxus-component-preview-frame');
+    expect(frame.getAttribute('src')).toMatch(new RegExp(`^http://od-[a-f0-9]{32}\\.localhost:17456${previewUrl}$`));
+    expect(fetch.mock.calls.some(([path]) => String(path).endsWith('/dioxus-sandbox/build'))).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Code' }));
+    expect(await screen.findByText(/rsx!/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Preview in Dioxus' })).toBeTruthy();
+    expect(screen.queryByTestId('dioxus-component-preview-frame')).toBeNull();
+  });
+
+  it('offers no Dioxus preview for .rs files without rsx! or #[component]', async () => {
+    mockFetch(() => new Response('fn main() { println!("hi"); }'));
+    render(<FileViewer projectId={projectId} projectKind="prototype"
+      file={{ name: 'main.rs', kind: 'code', mime: 'text/plain', size: 30, mtime: 1 }} />);
+    expect(await screen.findByText(/println!/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Preview in Dioxus' })).toBeNull();
+  });
+});
+
+describe('RustPreviewPanel Open in Canvas', () => {
+  const running: DevPreviewStatusResponse = { active: true, detectedTemplate: 'dx', session: {
+    projectId, template: 'dx', status: 'running', proxyBasePath: `${root}/dev-preview/app/`,
+    startedAt: 1, lastActivityAt: 1, idleTimeoutMs: 60000, exitCode: null, recentLogs: [],
+  } };
+  const detectWasm = { mode: 'wasm-dev-server', framework: null, ...noTargets } satisfies RustPreviewCapabilities;
+
+  it('opens a live-preview tab with the session proxy path and closes the dialog', async () => {
+    vi.useFakeTimers();
+    mockFetch((path) => {
+      if (path === `${root}/rust-previews/detect`) return json(detectWasm);
+      if (path === `${root}/dev-preview/status`) return json(running);
+      if (path === '/api/preview/isolation') return json(isolation);
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    const onOpenLivePreviewTab = vi.fn();
+    const onClose = vi.fn();
+    await act(async () => {
+      render(<RustPreviewPanel projectId={projectId} onClose={onClose}
+        onOpenTerminalTab={vi.fn()} onOpenLivePreviewTab={onOpenLivePreviewTab} />);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Open in Canvas' }));
+    expect(onOpenLivePreviewTab).toHaveBeenCalledWith(`${root}/dev-preview/app/`);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('hides Open in Canvas while the dev server is not running', async () => {
+    vi.useFakeTimers();
+    mockFetch((path) => {
+      if (path === `${root}/rust-previews/detect`) return json(detectWasm);
+      if (path === `${root}/dev-preview/status`) return json(stopped);
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    await act(async () => {
+      render(<RustPreviewPanel projectId={projectId} onClose={vi.fn()}
+        onOpenTerminalTab={vi.fn()} onOpenLivePreviewTab={vi.fn()} />);
+    });
+    expect(screen.getByText('Stopped')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Open in Canvas' })).toBeNull();
+  });
+});
+
+describe('full-canvas live dev-preview tab', () => {
+  const liveTabId = rustLivePreviewTabId(projectId);
+
+  it('recognizes only rust-live-preview: tab ids', () => {
+    expect(rustLivePreviewTabId(projectId)).toBe(`rust-live-preview:${projectId}`);
+    expect(isRustLivePreviewTabId(liveTabId)).toBe(true);
+    expect(isRustLivePreviewTabId('terminal:term-1')).toBe(false);
+    expect(isRustLivePreviewTabId('rust-live-preview:')).toBe(false);
+    expect(isRustLivePreviewTabId('src/main.rs')).toBe(false);
+  });
+
+  it('opens a bridged full-canvas tab with Reload, Stop, Settings, and Close', async () => {
+    let status: DevPreviewStatusResponse = { active: true, detectedTemplate: 'dx', session: {
+      projectId, template: 'dx', status: 'running', proxyBasePath: `${root}/dev-preview/app/`,
+      startedAt: 1, lastActivityAt: 1, idleTimeoutMs: 60000, exitCode: null, recentLogs: [],
+    } };
+    const fetch = mockFetch((path) => {
+      if (path === `${root}/rust-previews/detect`) {
+        return json({ mode: 'wasm-dev-server', framework: null, ...noTargets } satisfies RustPreviewCapabilities);
+      }
+      if (path === `${root}/dev-preview/status`) return json(status);
+      if (path === `${root}/dev-preview/stop`) {
+        status = { ...stopped, detectedTemplate: 'dx' };
+        return json({ ok: true });
+      }
+      if (path === '/api/preview/isolation') return json(isolation);
+      return json({ folders: [] });
+    });
+    const onTabsStateChange = vi.fn();
+    function Harness({ files }: { files: ProjectFile[] }) {
+      const [tabsState, setTabsState] = useState<OpenTabsState>({ tabs: [], active: null });
+      return (
+        <FileWorkspace projectId={projectId} projectKind="prototype" files={files}
+          liveArtifacts={[]} isDeck={false} onRefreshFiles={vi.fn()}
+          tabsState={tabsState}
+          onTabsStateChange={(next) => {
+            onTabsStateChange(next);
+            setTabsState(next);
+          }}
+        />
+      );
+    }
+    render(<Harness files={[{ name: 'Cargo.toml', kind: 'code', mime: 'text/plain', size: 40, mtime: 1 }]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Rust Preview' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open in Canvas' }));
+    const frame = await screen.findByTestId('rust-live-preview-frame');
+    expect(onTabsStateChange).toHaveBeenCalledWith(expect.objectContaining({
+      active: liveTabId, tabs: [liveTabId],
+    }));
+    expect(frame.getAttribute('src')).toMatch(
+      new RegExp(`^http://od-[a-f0-9]{32}\\.localhost:17456${root}/dev-preview/app/\\?odPreviewBridge=1$`),
+    );
+    expect(frame.getAttribute('sandbox')).toContain('allow-same-origin');
+    expect(frame.getAttribute('allow')).toContain('cross-origin-isolated');
+    expect(screen.getByText('Live Dev Preview')).toBeTruthy();
+    const canvas = within(frame.closest('.rust-live-preview-viewer') as HTMLElement);
+    // Reload remounts the frame.
+    fireEvent.click(canvas.getByRole('button', { name: 'Reload' }));
+    expect(screen.getByTestId('rust-live-preview-frame')).not.toBe(frame);
+    // Settings reopens the Rust Preview dialog.
+    fireEvent.click(canvas.getByRole('button', { name: 'Preview settings' }));
+    expect(await screen.findByRole('button', { name: 'Open in Canvas' })).toBeTruthy();
+    // Stop ends the session; the canvas reports Stopped without an iframe.
+    fireEvent.click(canvas.getByRole('button', { name: 'Stop Preview' }));
+    await waitFor(() => expect(screen.queryByTestId('rust-live-preview-frame')).toBeNull());
+    expect((await canvas.findAllByText('Stopped')).length).toBeGreaterThan(0);
+    expect(fetch).toHaveBeenCalledWith(`${root}/dev-preview/stop`, expect.objectContaining({ method: 'POST' }));
+    // Close drops the tab.
+    fireEvent.click(canvas.getByRole('button', { name: 'Close' }));
+    expect(onTabsStateChange).toHaveBeenCalledWith(expect.objectContaining({ active: null, tabs: [] }));
+  });
+});
+
+describe('Rust/Slint/WGSL syntax highlighting', () => {
+  it('highlights Rust, Slint, and WGSL sources without empty output', async () => {
+    expect(resolveHighlightLanguage('rust')).toBe('cpp');
+    expect(resolveHighlightLanguage('slint')).toBe('css');
+    expect(resolveHighlightLanguage('wgsl')).toBe('wgsl');
+    await expect(highlightCode('fn main() { let x = 1; }', 'rust')).resolves.toContain('<span');
+    await expect(highlightCode('component App { in property <string> title; }', 'slint')).resolves.toContain('<span');
+    await expect(highlightCode('@vertex fn vs() -> vec4<f32> { return vec4<f32>(0.0); }', 'wgsl')).resolves.toContain('<span');
+    await expect(highlightCode('+ added\n- removed', 'diff')).resolves.toContain('shiki');
+  });
+
+  it('resolves every fallback to a grammar the web bundle ships', async () => {
+    const { bundledLanguages } = await import('shiki/bundle/web');
+    for (const lang of ['rust', 'go', 'swift', 'ruby', 'diff', 'toml', 'dockerfile', 'slint']) {
+      const resolved = resolveHighlightLanguage(lang);
+      expect(resolved === 'text' || resolved in bundledLanguages).toBe(true);
+    }
+  });
+
+  it('labels rs, slint, and wgsl fenced blocks in Markdown files', async () => {
+    const md = [
+      '```rs', 'fn main() {}', '```',
+      '```slint', 'component App inherits Window {}', '```',
+      '```wgsl', '@compute @workgroup_size(1) fn m() {}', '```',
+    ].join('\n');
+    mockFetch(() => new Response(md));
+    render(<FileViewer projectId={projectId} projectKind="prototype"
+      file={{ name: 'notes.md', kind: 'text', mime: 'text/markdown', size: md.length, mtime: 1 }} />);
+    await waitFor(() => {
+      const labels = Array.from(document.querySelectorAll('[data-code-language]'))
+        .map((el) => el.getAttribute('data-code-language'));
+      expect(labels).toEqual(expect.arrayContaining(['Rust', 'Slint', 'WGSL']));
+    });
+    await waitFor(() => {
+      expect(document.querySelectorAll('pre.markdown-shiki').length).toBe(3);
+    });
   });
 });
 
